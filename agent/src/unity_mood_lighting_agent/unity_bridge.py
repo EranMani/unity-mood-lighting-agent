@@ -940,8 +940,13 @@ def create_light(
 
 
 def count_lights() -> int:
-    """How many Light components currently exist in the scene. Used by the
-    MAX_LIGHTS guardrail in tools.py before create_light runs."""
+    """How many Light components currently exist in the scene, total
+    (includes disabled/baseline ones). Kept for general visibility;
+    the MAX_LIGHTS guardrail uses count_agent_lights() instead (see
+    2026-11-29 note there) — this function alone would make the cap
+    permanently unreachable-blocked on any scene with >= MAX_LIGHTS
+    original lights, confirmed live as the real reason create_light
+    was unconditionally rejected on the 77-light Synty scene."""
     result = subprocess.run(
         [UNITY_EXE, "command", "gameobject find", "--type", "Light", "--project-path", PROJECT_PATH, "--result-only"],
         capture_output=True,
@@ -949,6 +954,30 @@ def count_lights() -> int:
         check=True,
     )
     return len(json.loads(result.stdout))
+
+
+def count_agent_lights() -> int:
+    """2026-11-29, Eran's call: how many Light components the AGENT
+    itself created (name prefix AGENT_LIGHT_PREFIX), this case. The
+    MAX_LIGHTS cap's real purpose is stopping the agent from spamming
+    its OWN lights without bound — it was never meant to count a
+    scene's pre-existing fixtures. On the old sparse scenes (~20-30
+    lights total) this distinction didn't matter because baseline
+    lights stayed near/under MAX_LIGHTS anyway; on the 77-light Synty
+    scene, counting everything made create_light permanently rejected,
+    confirmed live as the actual reason the agent 'never created new
+    lights' — not a reasoning/behavioral failure as first suspected."""
+    result = subprocess.run(
+        [UNITY_EXE, "command", "gameobject find", "--type", "Light", "--project-path", PROJECT_PATH, "--result-only"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    names = json.loads(result.stdout)
+    return sum(
+        1 for n in names
+        if str(n.get("hierarchyPath", "")).rsplit("/", 1)[-1].startswith(_AGENT_LIGHT_PREFIX)
+    )
 
 
 def delete_object(target: str) -> None:
@@ -1614,6 +1643,86 @@ return new {
 def _baseline_path_for_scene(scene_path: str) -> str:
     safe_name = "".join(c if c.isalnum() else "_" for c in scene_path)
     return os.path.join(_BASELINE_DIR, f"{safe_name}.json")
+
+
+# Must match tools.py's AGENT_LIGHT_PREFIX. Duplicated here (not imported)
+# because tools.py imports FROM unity_bridge.py, not the other way —
+# importing it back would be circular.
+_AGENT_LIGHT_PREFIX = "AgentLight_"
+
+_DISABLE_BASELINE_LIGHTS_SCRIPT = """
+var lights = UnityEngine.Object.FindObjectsByType<UnityEngine.Light>(UnityEngine.FindObjectsSortMode.None);
+int disabledCount = 0;
+foreach (var l in lights) {
+    if (!l.gameObject.name.StartsWith("__PREFIX__")) {
+        l.enabled = false;
+        disabledCount++;
+    }
+}
+return new { disabled_count = disabledCount, total_lights = lights.Length };
+""".strip()
+
+
+def disable_baseline_lights() -> dict:
+    """2026-11-29, Eran's call: the scene's 77 ORIGINAL lights are no
+    longer something the agent reasons about individually — they get
+    disabled unconditionally, ONCE per case (right after baseline
+    capture, before attempt 1), in ONE batched script-eval call. The
+    agent builds its lighting entirely from scratch via create_light/
+    create_light_near; LightRoleAssignment now only covers those. This
+    replaces the old per-attempt 'unused_this_attempt' selective-disable
+    path entirely. Re-enabling happens for free via the existing
+    enabled_restore baseline capture/restore cycle at case end — no new
+    reset mechanism needed. Never touches a light whose name starts with
+    AGENT_LIGHT_PREFIX (tools.py), so an agent-created light from an
+    earlier attempt in the same case survives this call untouched."""
+    script = _DISABLE_BASELINE_LIGHTS_SCRIPT.replace("__PREFIX__", _AGENT_LIGHT_PREFIX)
+    result = _run_unity_script(script)
+    return json.loads(result.stdout)
+
+
+def get_baseline_light_summary(scene_path: str | None = None) -> dict | None:
+    """Reads the already-captured scene_baselines/<scene>.json (one
+    batched Unity call, done once ever per scene by capture_scene_baseline)
+    and returns an AGGREGATE summary of the scene's ORIGINAL lighting
+    style — counts by type, intensity/range/color-temperature spread,
+    a few named highlights — not a per-light dump. 2026-11-29, Eran's
+    call: the lighting agent should understand the GENERAL idea of how
+    the scene's creator lit it (as creative inspiration), not treat
+    all 77 original lights as individual objects it must account for —
+    those are being disabled wholesale (see disable_baseline_lights()).
+    Returns None if no baseline has been captured yet for this scene."""
+    if scene_path is None:
+        scene_path = get_active_scene().path
+    path = _baseline_path_for_scene(scene_path)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    lights = data.get("lights", [])
+    if not lights:
+        return {"light_count": 0}
+    intensities = [l["intensity"] for l in lights]
+    color_temps = [l["color_temperature"] for l in lights if l.get("use_color_temperature")]
+    type_counts: dict[str, int] = {}
+    for l in lights:
+        type_counts[l["type"]] = type_counts.get(l["type"], 0) + 1
+    # A handful of named highlights (not all 77) — whichever lights the
+    # scene's own artist made brightest, likely the intended focal fixtures.
+    highlights = sorted(lights, key=lambda l: l["intensity"], reverse=True)[:5]
+    return {
+        "light_count": len(lights),
+        "type_counts": type_counts,
+        "intensity_min": min(intensities),
+        "intensity_max": max(intensities),
+        "intensity_avg": round(sum(intensities) / len(intensities), 2),
+        "color_temperature_min": min(color_temps) if color_temps else None,
+        "color_temperature_max": max(color_temps) if color_temps else None,
+        "highlights": [
+            {"name": l["name"], "intensity": l["intensity"], "type": l["type"], "color_temperature": l.get("color_temperature")}
+            for l in highlights
+        ],
+    }
 
 
 def capture_scene_baseline(scene_path: str | None = None) -> dict:

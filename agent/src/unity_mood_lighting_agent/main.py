@@ -52,7 +52,7 @@ from unity_mood_lighting_agent.spatial_agent import (
     format_spatial_breakdown_for_prompt,
     load_cached_spatial_breakdown,
 )
-from unity_mood_lighting_agent.tools import cleanup_agent_lights
+from unity_mood_lighting_agent.tools import AGENT_LIGHT_PREFIX, cleanup_agent_lights
 from unity_mood_lighting_agent.unity_bridge import (
     CONTRAST_SPREAD_FLOOR,
     P10_CEILING,
@@ -60,6 +60,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     capture_scene_baseline,
     check_frame_contrast,
     check_frame_visibility,
+    disable_baseline_lights,
     ensure_scene_ready,
     get_active_scene,
     get_ambient,
@@ -140,10 +141,19 @@ def _snapshot_lever_state() -> dict:
     (2026-11-25, Eran's call) — we no longer trust the agent's own
     self-reported lever_accounting alone, since its changes_summary has
     been caught diverging from reality before (see docs/mood-test-
-    results.md). Captures everything a Lever category could touch."""
+    results.md). Captures everything a Lever category could touch.
+
+    2026-11-29, Eran's call: scoped to AGENT-CREATED lights only. This
+    was found live as a THIRD redundant per-light get_light_properties()
+    loop (after get_scene_context() and the real_light_state loop,
+    already fixed) — called twice per attempt (before + after), so on
+    the 77-light Synty scene this alone was ~230s of pure Unity CLI
+    round-trip overhead every attempt. The scene's original lights are
+    disabled wholesale and never touched again this case, so there's
+    nothing to diff there anyway."""
     lights = {}
     for o in list_scene_transforms():
-        if not o.is_light:
+        if not o.is_light or not o.name.startswith(AGENT_LIGHT_PREFIX):
             continue
         lp = get_light_properties(o.instance_id)
         lights[o.instance_id] = {
@@ -481,6 +491,12 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
     print(f"[baseline] {baseline['status']}")
     restore_scene_baseline()
     print("[scene] restored lights/probes/skybox/post-processing to captured baseline")
+    disable_result = disable_baseline_lights()
+    print(
+        f"[scene] disabled {disable_result['disabled_count']}/{disable_result['total_lights']} original "
+        "lights wholesale (2026-11-29, Eran's call: agent builds lighting entirely from scratch now; "
+        "re-enabled for free by restore_scene_baseline() at case end via enabled_restore)"
+    )
     readiness = ensure_scene_ready()
     print(
         f"[scene] ready: {readiness['light_count']} light(s) ({readiness['lights_fixed']} set to Realtime), "
@@ -551,6 +567,16 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
     ) as t:
         print(f"[trace] https://platform.openai.com/traces/trace?trace_id={t.trace_id}")
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            # NOTE (2026-11-29): the spatial breakdown does NOT need to be
+            # appended here — get_scene_context() (agent.py) already
+            # includes it via load_cached_spatial_breakdown(), reading the
+            # same cache file ensure_spatial_breakdown() populates below.
+            # An earlier version of this line duplicated it, adding the
+            # full spatial-breakdown text to the prompt TWICE every
+            # attempt — found live while investigating the 20-min/attempt
+            # slowdown. Still explained to the agent (via instructions in
+            # agent.py) to cross-reference spatial anchors against the
+            # real screenshot, not place lights at a suggested point blindly.
             prompt_text = f"Current scene objects:\n{get_scene_context()}\n\nTask: {task}"
             if attempt == 1:
                 prompt_text += (
@@ -562,7 +588,15 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     "how far to push up from too-dim, which is the failure pattern seen repeatedly "
                     "when attempts started conservative and either stayed timid or overcorrected into "
                     "near-black much later. This does not apply to soft/diffuse moods where a gentle "
-                    "intensity genuinely is the right choice."
+                    "intensity genuinely is the right choice.\n\n"
+                    "CONCRETE NUMBER, not a vague 'bigger' (2026-11-29, a real failure caught live: "
+                    "the agent picked key intensity 0.9 against a scene whose existing lights sit "
+                    "mostly at 0.1-0.5 — barely above baseline, nowhere near 'exaggerated', and the "
+                    "key never read as dominant across 3 attempts as a direct result). For "
+                    "RESTRAINED/THREAT moods (horror, noir, thriller) specifically: your key's "
+                    "intensity should start at AT LEAST 3-5x the brightest EXISTING light currently "
+                    "in the scene (check the real values in the scene context above), not a modest "
+                    "bump from whatever that light already was."
                 )
             if len(scores_this_run) >= 2 and scores_this_run[-1] <= scores_this_run[-2]:
                 prompt_text += (
@@ -628,32 +662,47 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             for assignment in decision.light_role_assignments:
                 print(f"  [role] {assignment.instance_id}: {assignment.role.value} — {assignment.reasoning}")
 
-            # Enforce UNUSED actually meaning something (2026-11-28,
-            # Eran's call). Found live: the agent would mark a dozen+
-            # pre-existing lights unused_this_attempt while they stayed
-            # fully lit — narrative bookkeeping with zero real effect,
-            # quietly flattening whatever contrast the agent's chosen
-            # key/fill/rim were trying to carve ("dull as hell" horror
-            # result, even though the agent's role assignments on paper
-            # looked like a real composition). Disabling here, not at
-            # baseline-restore time, so each attempt starts from the
-            # TRUE original (all lights on) and only THIS attempt's own
-            # unused calls get switched off — restore_scene_baseline()
-            # now also captures/restores `enabled`, so the next attempt
-            # naturally resets every light back to visible.
-            unused_ids = [a.instance_id for a in decision.light_role_assignments if a.role == LightRole.UNUSED]
+            # 2026-11-29, Eran's call: scene originals are disabled
+            # wholesale once per case now (disable_baseline_lights(),
+            # called in setup, before attempt 1) — the old per-attempt
+            # UNUSED-enforcement here was superseded by that, AND was one
+            # of the two redundant per-light get_light_properties() loops
+            # (77 Unity CLI round-trips, ~1.5s each) found live as the
+            # dominant cost behind 20-min/attempt runs. UNUSED is now
+            # scoped to the agent's OWN lights only (LightRoleAssignment's
+            # docstring enforces this), so this loop only ever touches a
+            # handful of lights, not 77.
+            scene_transforms_this_attempt = list_scene_transforms()
+            agent_light_ids_this_scene = {
+                o.instance_id for o in scene_transforms_this_attempt
+                if o.is_light and o.name.startswith(AGENT_LIGHT_PREFIX)
+            }
+            unused_ids_raw = [a.instance_id for a in decision.light_role_assignments if a.role == LightRole.UNUSED]
+            unused_ids = [i for i in unused_ids_raw if i in agent_light_ids_this_scene]
+            skipped_non_agent_light = set(unused_ids_raw) - agent_light_ids_this_scene
+            if skipped_non_agent_light:
+                # Benign skip: the model named a role for something that
+                # isn't (or no longer is) one of its own lights — a
+                # non-light container, or a baseline light it shouldn't
+                # be assigning roles to in the first place per the new
+                # scoped instructions.
+                print(f"  [skipped non-agent-light UNUSED assignment(s)] {skipped_non_agent_light}")
             if unused_ids:
                 for instance_id in unused_ids:
                     set_light_properties(target=instance_id, enabled=False)
                 print(f"  [disabled unused] {unused_ids}")
 
+            # Only read real state for the agent's OWN lights — this is
+            # the other half of the N+1 fix: was iterating all 77
+            # baseline lights + any agent lights every attempt before.
             real_light_state = []
-            for o in list_scene_transforms():
-                if o.is_light:
+            for o in scene_transforms_this_attempt:
+                if o.is_light and o.instance_id in agent_light_ids_this_scene:
                     lp = get_light_properties(o.instance_id)
                     print(
                         f"  [light] {o.name}: intensity={lp.intensity} range={lp.range} "
-                        f"shadow_type={lp.shadow_type} color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f})"
+                        f"shadow_type={lp.shadow_type} shadow_strength={lp.shadow_strength} "
+                        f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f})"
                     )
                     real_light_state.append(
                         {
@@ -662,6 +711,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                             "intensity": lp.intensity,
                             "range": lp.range,
                             "shadow_type": lp.shadow_type,
+                            "shadow_strength": lp.shadow_strength,
                             "color": [round(lp.color_r or 0.0, 2), round(lp.color_g or 0.0, 2), round(lp.color_b or 0.0, 2)],
                         }
                     )
@@ -692,6 +742,21 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 print(
                     f"  [ratio] target_key_fill_ratio={decision.mood_breakdown.target_key_fill_ratio:.1f} "
                     "real=n/a (no FILL light tagged this attempt)"
+                )
+
+            # Matching diagnostic for the new target_shadow_strength field
+            # (2026-11-28) — same observe-before-enforcing caution as the
+            # ratio diagnostic above. Compares the KEY light's real
+            # shadow_strength against what the agent committed to.
+            key_shadow_strengths = [
+                s["shadow_strength"] for s in real_light_state
+                for a in decision.light_role_assignments
+                if a.instance_id == s["instance_id"] and a.role == LightRole.KEY and s.get("shadow_strength") is not None
+            ]
+            if key_shadow_strengths:
+                print(
+                    f"  [shadow] target_shadow_strength={decision.mood_breakdown.target_shadow_strength:.2f} "
+                    f"real_key_shadow_strength={max(key_shadow_strengths):.2f}"
                 )
 
             # Deterministic lever-usage diff, same scene-reads as above —
@@ -1080,7 +1145,11 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 f"target_contrast={decision.mood_breakdown.target_contrast.value}, "
                 f"target_key_fill_ratio={decision.mood_breakdown.target_key_fill_ratio:.1f} "
                 "(the key:fill intensity ratio it says it's aiming for — compare against the REAL light "
-                "state below; a big gap between this and reality is itself worth calling out)\n\n"
+                "state below; a big gap between this and reality is itself worth calling out), "
+                f"target_shadow_strength={decision.mood_breakdown.target_shadow_strength:.2f} "
+                "(the KEY light's shadow_strength it committed to — compare against the real shadow_type/"
+                "shadow_strength in the light state below; shadow is a co-equal success factor with key "
+                "dominance, not a secondary detail, weigh it accordingly in your critique)\n\n"
                 f"Agent's stated reasoning for THIS attempt (its own intent, not your verdict):\n{decision.reasoning}\n\n"
                 f"How the agent says it addressed YOUR LAST recommendations (verified against the real "
                 f"scene diff by code, not taken on faith):\n{ack_text}\n\n"

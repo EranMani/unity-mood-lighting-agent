@@ -2986,3 +2986,97 @@ approach, not silently abandoned or hidden behind the eventual working
 version. The shipped result (frustum-only) is honestly a smaller win
 than hoped (occlusion would be better), but it's real, measured, and
 true — a 0-to-35/84 improvement, not a 0-to-84 one.
+
+## 2026-11-29: root-cause fixes for 20-min/attempt slowness + agent never creating lights
+
+Eran disputed a "visually improved" `horror` render as insufficient
+("just looks dark... where is the key light? fill light?") and
+separately flagged two real process-trust doubts: every attempt was
+taking ~20 minutes on the 77-light Synty scene, and the agent appeared
+to only ever repurpose pre-existing lights, never build its own.
+Investigation (not another prompt tweak) found 4 real, confirmed bugs:
+
+1. **Duplicate spatial-breakdown injection.** A fix wiring the spatial
+   agent's output into the lighting agent's prompt duplicated text
+   `get_scene_context()` already injects via `load_cached_spatial_breakdown()`
+   — the same breakdown was appearing twice in every prompt. Removed
+   the duplicate; `get_scene_context()` remains the single injection
+   point, matching its own module docstring design.
+2. **Three separate N+1 per-light loops.** `get_light_properties()` is
+   one Unity CLI subprocess round-trip per light (~1.5s, measured
+   live). `get_scene_context()`, the attempt loop's `real_light_state`
+   build, and `_snapshot_lever_state()` (called twice/attempt, before
+   + after) each walked ALL lights individually — on this scene's 77
+   lights, that's ~115s × effectively 4 calls/attempt, pure plumbing
+   overhead before the LLM even started. Fixed by scoping all three to
+   agent-created lights only (see #4) — on attempt 1 that's 0 lights,
+   negligible cost at any later attempt (a handful, not 77).
+3. **`MAX_LIGHTS` cap counted disabled baseline lights.** This is the
+   actual, confirmed reason the agent "never created new lights" — not
+   a reasoning/behavioral failure as first suspected. `count_lights()`
+   (used by both `create_light` and `create_light_near`'s guardrail)
+   counts every `Light` component in the scene via `gameobject find`,
+   with no `enabled` or ownership filter. On a scene with 77 original
+   lights, that's always far past `MAX_LIGHTS=10`, so creation was
+   **unconditionally rejected** regardless of mood or prompt. Added
+   `count_agent_lights()` (filters by `AGENT_LIGHT_PREFIX`) and wired
+   it into both guardrails — the cap now only limits lights the agent
+   itself has created, which was always its real intent (comment:
+   "stop runaway light spam", never meant to count a scene's own
+   fixtures).
+4. **Architecture change (Eran's call): build from scratch, not
+   reuse.** The scene's ~77 original lights are now disabled wholesale,
+   once per case (`disable_baseline_lights()`, one batched script-eval
+   call, right after baseline capture/restore, before attempt 1) — not
+   selectively via the old per-attempt `unused_this_attempt` path.
+   Re-enabling at case end rides the existing `enabled_restore`
+   baseline capture/restore cycle for free, no new reset mechanism
+   needed. `LightRoleAssignment`/`LightRole` scope narrowed from "every
+   light in the scene" to "lights YOU created" — the agent is no longer
+   responsible for individually accounting for 77 pre-existing fixtures.
+   `get_scene_context()` now shows the agent's own lights in full detail
+   (cheap, few of them) plus ONE aggregate summary of the scene's
+   original lighting style (`get_baseline_light_summary()`, reading the
+   already-cached `scene_baselines/<scene>.json` — type counts,
+   intensity/color-temp spread, a handful of named highlights) as
+   creative reference only, never a per-light obligation.
+
+**Real finding from the baseline summary data itself:** this scene's
+own artist used light intensities up to **30** (avg 3.87) — the agent's
+own attempts had been producing key intensities of 0.9-1.5, barely
+above the scene's dimmest fixtures. Strengthened the "first attempt,
+overshoot on purpose" instruction with a concrete anchor (restrained/
+threat moods: start at least 3-5x the brightest existing light) instead
+of a vague "exaggerated."
+
+**Also found and fixed while diagnosing an iteration that regressed**
+(5/10, down from 6/10): the judge recommended "decrease key intensity"
+in the SAME verdict that scored `key_light_dominance` low (not dominant
+enough) — a real self-contradiction, not something to comply with
+literally. Added an explicit instruction: don't follow a judge
+recommendation that would make the judge's own stated problem worse;
+state the contradiction in `judge_feedback_acknowledgments` instead and
+reach for the lever that's actually washing out contrast (fill/ambient/
+grading), not the key.
+
+**Verified live, same `horror` task, same scene:**
+- Agent built a real 3-light key/fill/rim composition from scratch
+  (`AgentLight_Horror_Key/Fill/Rim`) — the first time this scene
+  produced agent-created lights at all.
+- PASS on attempt 1, 6/10 (`contrast_execution=6, color_story_execution=7,
+  shadow_structure=5, key_light_dominance=6`).
+- Total case runtime down from ~20 min/attempt to a few minutes total,
+  for the whole case (not per attempt).
+- Vision-checked the result image: real directional falloff gradient
+  now visible (bright near the key, properly black on the far side) —
+  genuine shadow structure, not a flat dark wash. Still reads more
+  "moody sci-fi lounge" than true horror per Eran's bar — emissive
+  screens/panels still visually compete with the actual key light, no
+  single hard-dominant key yet. Assessed as a mood-craft gap now, not
+  a plumbing one — the infrastructure this session fixed was blocking
+  any real craft iteration from mattering at all.
+
+**Not yet done:** the `horror`-specific iterate-to-8/10 loop Eran
+originally asked for (paused mid-iteration to investigate the process
+doubts first, per his explicit instruction) — picking back up now that
+the pipeline is confirmed sound.

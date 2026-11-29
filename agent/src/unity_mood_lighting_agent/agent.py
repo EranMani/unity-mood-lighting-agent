@@ -44,6 +44,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     get_active_scene,
     get_ambient,
     get_baseline_brightness,
+    get_baseline_light_summary,
     get_color_adjustments,
     get_fog,
     get_light_properties,
@@ -51,6 +52,9 @@ from unity_mood_lighting_agent.unity_bridge import (
     get_vignette,
     list_scene_transforms,
 )
+
+# Must match tools.py's AGENT_LIGHT_PREFIX / unity_bridge.py's _AGENT_LIGHT_PREFIX.
+_AGENT_LIGHT_PREFIX = "AgentLight_"
 
 
 class ContrastLevel(str, Enum):
@@ -129,11 +133,25 @@ class MoodBreakdown(BaseModel):
         "noir/thriller. This is a number you commit to BEFORE setting light intensities, not a description of what "
         "you already did."
     )
+    target_shadow_strength: float = Field(
+        description="2026-11-28: the real shadow_strength (0-1) you're committing your KEY light to, BEFORE "
+        "tool calls. A bright, well-placed key with weak shadow_strength still reads flat — shadow is a co-equal "
+        "success factor with key dominance, not a cosmetic afterthought. Rough guide (Unity shadow-rendering "
+        "convention): 0.3-0.5 for soft/airy/high-key moods (soft_ambient), 0.6-0.7 for medium-contrast, "
+        "0.8-1.0 for dramatic/horror/noir/thriller — these moods should almost always end up at the top of this "
+        "range, a horror scene with shadow_strength below 0.7 is under-committing regardless of how dark the "
+        "room otherwise looks."
+    )
 
 
 class LightRole(str, Enum):
-    """Studio-lighting role for a single light, EVERY light in the scene,
-    every attempt (2026-11-26, Eran's call) — not a free-text description.
+    """Studio-lighting role for a single light. 2026-11-29, Eran's call:
+    scope narrowed to AGENT-CREATED lights only — the scene's original
+    lights are disabled wholesale now (disable_baseline_lights()), so
+    there's nothing to assign a role to there anymore; UNUSED is kept
+    only for the rare case of abandoning one of the agent's OWN earlier
+    lights mid-case, not for the scene's originals.
+
     Direct response to a real failure the new strict judge persona caught:
     the agent keeps producing scenes with small self-illuminating glows
     (a screen, a ceiling panel) while the room around them stays
@@ -152,14 +170,18 @@ class LightRole(str, Enum):
     FILL = "fill"  # secondary, keeps shadows readable without flattening the key's drama. Roughly 10-30% of the key's intensity — never fully off, never competing with the key.
     RIM = "rim"  # edge/backlight separation, pulls a subject's silhouette off the background. Usually the weakest of the three in intensity.
     PRACTICAL = "practical"  # a light that exists to glow ITSELF (a screen, a sign, a lamp fixture) rather than to illuminate the room around it. Legitimate role, but does NOT count as lighting the scene — a frame with only PRACTICAL lights and a black room is the exact failure mode the judge now explicitly fails.
-    UNUSED = "unused_this_attempt"  # exists in the scene, deliberately not touched or leaned on this attempt
+    UNUSED = "unused_this_attempt"  # one of YOUR OWN earlier-created lights that you're deliberately abandoning this attempt — not for the scene's original lights, which are already disabled.
 
 
 class LightRoleAssignment(BaseModel):
-    """One light's role for this attempt. Every light currently in the
-    scene gets an entry — exhaustive, same as LeverUsage — specifically so
-    main.py (and future tooling) can see how the agent is mapping the
-    scene's lights, not just infer it from raw intensity/color numbers."""
+    """One AGENT-CREATED light's role for this attempt. 2026-11-29: scope
+    narrowed from 'every light in the scene' to only the lights YOU
+    created via create_light/create_light_near (this attempt or a
+    previous one in this same case) — the scene's 77 original lights are
+    disabled wholesale and no longer need individual role accounting.
+    Still exhaustive over your OWN lights, same reasoning as LeverUsage:
+    main.py (and future tooling) can see how you're mapping your own
+    lighting, not just infer it from raw intensity/color numbers."""
 
     instance_id: str = Field(description="The light's instance_id from the scene context.")
     role: LightRole
@@ -235,12 +257,13 @@ class LightingDecision(BaseModel):
     )
     reasoning: str = Field(description="Given the mood_breakdown, the current scene state, and any previous attempt's score/feedback, explain what you are about to change and why. Write this BEFORE making tool calls.")
     light_role_assignments: list[LightRoleAssignment] = Field(
-        description="EVERY light in the scene by the end of this attempt — every light from the scene "
-        "context PLUS any you create this attempt via create_light — each assigned a LightRole with real "
-        "reasoning. This is your studio-lighting plan, made explicit: decide which light is doing the "
-        "KEY's work, which is FILL, which is RIM, which is just a PRACTICAL prop glow, and which you're "
-        "genuinely not using. Plan this BEFORE making tool calls, same as reasoning — it should drive "
-        "what you actually do with each light, not describe it after the fact."
+        description="EVERY light YOU created (this attempt or a previous attempt this case) via create_light/"
+        "create_light_near — NOT the scene's original lights, which are disabled wholesale and no longer "
+        "need individual accounting. Each gets a LightRole with real reasoning. This is your studio-lighting "
+        "plan, made explicit: decide which of YOUR lights is doing the KEY's work, which is FILL, which is "
+        "RIM, which is a PRACTICAL prop glow, which (if any) you're abandoning. Plan this BEFORE making tool "
+        "calls, same as reasoning — it should drive what you actually do with each light, not describe it "
+        "after the fact."
     )
     lever_accounting: list[LeverUsage] = Field(
         description="EVERY lever in the Lever enum, every attempt, each marked changed=True/False with a real "
@@ -307,14 +330,35 @@ agent = Agent(
         "real shadow boundary), not just glow at its own position. SIZE "
         "ITS RANGE AGAINST THE SCENE DIAGONAL (given below) — at least "
         "25-40% of it, regardless of mood; smaller reads as 'a bright dot "
-        "in the dark' no matter the intensity.\n"
+        "in the dark' no matter the intensity. PLACEMENT ANGLE MATTERS AS "
+        "MUCH AS INTENSITY (real cinematography convention): position it "
+        "roughly 30-45 degrees OFF-AXIS from the camera-subject line, "
+        "AND elevated/lowered 30-45 degrees from that axis too — a light "
+        "sitting near-frontal to the camera, or dead overhead, lights "
+        "every surface close to evenly and has no shadow gradient to "
+        "read, no matter how bright it is. For RESTRAINED/THREAT moods "
+        "(horror, noir, thriller) specifically: push the key LOWER than "
+        "the standard convention, near or below the subject's own height "
+        "— this throws shadows UPWARD across forms, inverting the "
+        "natural top-down expectation, which is exactly what reads as "
+        "unsettling instead of merely dim. Set shadow_strength to your "
+        "committed target_shadow_strength explicitly — don't leave it at "
+        "whatever the light already had.\n"
         "- FILL: dimmer secondary light(s), target_key_fill_ratio sets the "
         "real key:fill INTENSITY ratio (standard photography/cinema "
         "convention) — ~2-3 for soft moods, ~4-6 medium-contrast, ~7-10+ "
         "for horror/noir/thriller. Never near 1:1 (flat) or fill=0 (reads "
-        "as a flat dark wash, not 'more dramatic'). set_ambient is a "
-        "SEPARATE, scene-wide lever (see below) — it still usually wants "
-        "to go near 0 for dramatic moods regardless of your fill ratio.\n"
+        "as a flat dark wash, not 'more dramatic'). For RESTRAINED/THREAT "
+        "moods, keep fill genuinely minimal, not just numerically ~1/8th "
+        "of key — a near-absent fill is what lets shadow_strength actually "
+        "read as dramatic; a fill that's technically '1/8th' of an "
+        "extremely bright key can still wash out shadow contrast in "
+        "absolute terms. set_ambient is a SEPARATE, scene-wide lever (see "
+        "below) — it still usually wants to go near 0 for dramatic moods "
+        "regardless of your fill ratio, and ambient left too high is a "
+        "common silent cause of 'shadow_strength=1.0 but the shadow still "
+        "doesn't read' — ambient lifts the shadow SIDE's light level "
+        "directly, independent of the key/shadow settings.\n"
         "- RIM (optional, strong payoff when geometry allows): positioned "
         "behind/beside the subject, aimed back toward camera — traces an "
         "edge separating subject from a dark background. The most "
@@ -339,6 +383,22 @@ agent = Agent(
         "spread) — they're a safety net against degenerate results, not a "
         "style target; clearing them isn't the same as succeeding at the "
         "mood.\n\n"
+        "DON'T FOLLOW A JUDGE RECOMMENDATION THAT CONTRADICTS ITS OWN "
+        "SCORE (2026-11-29, a real failure caught live): if the judge "
+        "tells you to DECREASE key intensity in the SAME verdict where "
+        "key_light_dominance is scored low (the key isn't dominant "
+        "enough yet), that is a contradiction, not an instruction to "
+        "comply with literally — decreasing an already-not-dominant key "
+        "only makes it less dominant. The usual REAL fix for 'the key "
+        "feels too broad/bright/washed' when dominance is ALSO weak is "
+        "almost always one of: narrow the key's range (concentrate the "
+        "same or more light into a smaller, harder-edged pool), reduce "
+        "FILL/ambient (the thing actually washing out the contrast), or "
+        "push global grading darker — not reduce the key itself. State "
+        "this reasoning explicitly in judge_feedback_acknowledgments "
+        "(addressed=False, with the contradiction named) rather than "
+        "complying with a lever that would make your own stated problem "
+        "worse.\n\n"
         "RENDER PIPELINE ORDER: lights render FIRST — the only stage that "
         "creates LOCAL contrast (one area bright, another dark). Post-"
         "processing (exposure -> contrast -> saturation/color_filter -> "
@@ -441,22 +501,73 @@ def get_scene_context() -> str:
     of each other into an unreadable, overly flat result. Seeing what's
     ALREADY applied lets it reason about cumulative effect instead."""
     scene = list_scene_transforms()
-    transforms_section = "\n".join(
+
+    # 2026-11-29, Eran's call: the scene's ~77 ORIGINAL lights are no
+    # longer walked individually here (that was N separate Unity CLI
+    # round-trips via get_light_properties(), ~1.5s each — confirmed
+    # live as the dominant cost behind 20-min/attempt runs on this
+    # scene). They're disabled wholesale by main.py before attempt 1
+    # (disable_baseline_lights()) and summarized ONCE as an aggregate
+    # "how was this scene originally lit" style reference, not treated
+    # as individual objects needing a role. Only AGENT-CREATED lights
+    # (name prefix AGENT_LIGHT_PREFIX) get the expensive per-object
+    # get_light_properties() call — there are only ever a handful of
+    # those, so the N+1 cost that mattered at 77 is negligible at 3-5.
+    agent_lights = [o for o in scene if o.is_light and o.name.startswith(_AGENT_LIGHT_PREFIX)]
+    non_lights = [o for o in scene if not o.is_light]
+
+    agent_light_lines = "\n".join(
         f"- {o.name} (instance_id={o.instance_id}) "
         f"[{'IN VIEW' if o.in_view else 'off-camera, not currently visible'}]: "
-        f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), "
-        f"rot=({o.rot_x}, {o.rot_y}, {o.rot_z})"
-        + (
-            f", LIGHT intensity={(lp := get_light_properties(o.instance_id)).intensity}, "
-            f"color=({lp.color_r}, {lp.color_g}, {lp.color_b}), "
-            f"color_temperature={lp.color_temperature}K, "
-            f"bounce_intensity={lp.bounce_intensity}, "
-            f"range={lp.range}, spot_angle={lp.spot_angle}, "
-            f"shadow_type={lp.shadow_type}"
-            if o.is_light
-            else ""
+        f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), rot=({o.rot_x}, {o.rot_y}, {o.rot_z}), "
+        f"intensity={(lp := get_light_properties(o.instance_id)).intensity}, "
+        f"color=({lp.color_r}, {lp.color_g}, {lp.color_b}), "
+        f"color_temperature={lp.color_temperature}K, bounce_intensity={lp.bounce_intensity}, "
+        f"range={lp.range}, spot_angle={lp.spot_angle}, shadow_type={lp.shadow_type}, "
+        f"shadow_strength={lp.shadow_strength}"
+        for o in agent_lights
+    ) or "(none yet — this is attempt 1, or you haven't created any lights so far this case)"
+
+    non_light_lines = "\n".join(
+        f"- {o.name} (instance_id={o.instance_id}) "
+        f"[{'IN VIEW' if o.in_view else 'off-camera, not currently visible'}]: "
+        f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), rot=({o.rot_x}, {o.rot_y}, {o.rot_z})"
+        for o in non_lights
+    )
+
+    baseline_summary = get_baseline_light_summary()
+    if baseline_summary and baseline_summary.get("light_count"):
+        highlights_text = ", ".join(
+            f"{h['name']} ({h['type']}, intensity={h['intensity']}"
+            + (f", {h['color_temperature']}K" if h.get("color_temperature") else "")
+            + ")"
+            for h in baseline_summary["highlights"]
         )
-        for o in scene
+        baseline_section = (
+            f"SCENE'S ORIGINAL LIGHTING (for creative reference ONLY — all {baseline_summary['light_count']} "
+            "of these are DISABLED right now, you are building from scratch and are not responsible for "
+            "them individually): type breakdown "
+            f"{baseline_summary['type_counts']}, intensity range "
+            f"{baseline_summary['intensity_min']}-{baseline_summary['intensity_max']} "
+            f"(avg {baseline_summary['intensity_avg']}), "
+            + (
+                f"color temperature range {baseline_summary['color_temperature_min']}-"
+                f"{baseline_summary['color_temperature_max']}K, "
+                if baseline_summary.get("color_temperature_min") is not None
+                else ""
+            )
+            + f"brightest original fixtures (a general idea of the scene creator's intent, not a target to "
+            f"recreate): {highlights_text}."
+        )
+    else:
+        baseline_section = "SCENE'S ORIGINAL LIGHTING: none captured (scene may have no lights, or baseline not yet captured)."
+
+    transforms_section = (
+        f"YOUR OWN LIGHTS (create_light/create_light_near — the only lights you assign roles to):\n"
+        f"{agent_light_lines}\n\n"
+        f"{baseline_section}\n\n"
+        f"OTHER SCENE OBJECTS (non-lights, for spatial anchoring — positions/rotations only):\n"
+        f"{non_light_lines}"
     )
 
     bounds = get_scene_bounds()

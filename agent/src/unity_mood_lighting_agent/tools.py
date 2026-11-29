@@ -20,6 +20,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     check_position_within_bounds,
     check_rotation_aims_at_geometry,
     compute_look_at_rotation,
+    count_agent_lights,
     count_lights,
     create_light as _create_light,
     delete_object as _delete_object,
@@ -312,8 +313,8 @@ def create_light(
     Disc, Pyramid, Box, Tube. Returns the new light's instance_id — use
     set_light_properties and set_object_transform on it afterward for
     intensity/color/rotation."""
-    if count_lights() >= MAX_LIGHTS:
-        return f"Rejected: scene already has {MAX_LIGHTS} lights (the cap). Adjust existing lights instead of adding more."
+    if count_agent_lights() >= MAX_LIGHTS:
+        return f"Rejected: you've already created {MAX_LIGHTS} lights (the cap on YOUR OWN lights — the scene's original lights don't count toward this). Adjust one of your existing lights instead of adding more."
 
     bounds_error = _check_within_bounds((pos_x, pos_y, pos_z))
     if bounds_error is not None:
@@ -387,8 +388,8 @@ def create_light_near(
     target's position to get the light's actual position; the light is
     then rotated to face back at the target. Use create_light instead if
     the light shouldn't be tied to one specific object's position."""
-    if count_lights() >= MAX_LIGHTS:
-        return f"Rejected: scene already has {MAX_LIGHTS} lights (the cap). Adjust existing lights instead of adding more."
+    if count_agent_lights() >= MAX_LIGHTS:
+        return f"Rejected: you've already created {MAX_LIGHTS} lights (the cap on YOUR OWN lights — the scene's original lights don't count toward this). Adjust one of your existing lights instead of adding more."
 
     aim_at = _resolve_target(list_scene_transforms(), aim_at_target)
     if aim_at is None:
