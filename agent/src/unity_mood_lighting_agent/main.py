@@ -67,6 +67,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     get_color_adjustments,
     get_fog,
     get_light_properties,
+    set_light_properties,
     get_camera_view_bounds,
     get_scene_bounds,
     get_skybox,
@@ -626,6 +627,26 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             )
             for assignment in decision.light_role_assignments:
                 print(f"  [role] {assignment.instance_id}: {assignment.role.value} — {assignment.reasoning}")
+
+            # Enforce UNUSED actually meaning something (2026-11-28,
+            # Eran's call). Found live: the agent would mark a dozen+
+            # pre-existing lights unused_this_attempt while they stayed
+            # fully lit — narrative bookkeeping with zero real effect,
+            # quietly flattening whatever contrast the agent's chosen
+            # key/fill/rim were trying to carve ("dull as hell" horror
+            # result, even though the agent's role assignments on paper
+            # looked like a real composition). Disabling here, not at
+            # baseline-restore time, so each attempt starts from the
+            # TRUE original (all lights on) and only THIS attempt's own
+            # unused calls get switched off — restore_scene_baseline()
+            # now also captures/restores `enabled`, so the next attempt
+            # naturally resets every light back to visible.
+            unused_ids = [a.instance_id for a in decision.light_role_assignments if a.role == LightRole.UNUSED]
+            if unused_ids:
+                for instance_id in unused_ids:
+                    set_light_properties(target=instance_id, enabled=False)
+                print(f"  [disabled unused] {unused_ids}")
+
             real_light_state = []
             for o in list_scene_transforms():
                 if o.is_light:

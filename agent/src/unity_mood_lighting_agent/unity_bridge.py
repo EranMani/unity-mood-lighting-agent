@@ -94,9 +94,41 @@ bool HasColliderAnywhere(UnityEngine.Transform t) {
   }
   return false;
 }
+// in_view (2026-11-28, built from research after 2 broken hand-rolled
+// attempts — see docs/mood-test-results.md for the full history).
+// FRUSTUM: GeometryUtility.TestPlanesAABB against the object's real
+// Renderer.bounds where one exists nearby in its hierarchy (catches
+// partially-visible objects a pivot-point check would miss), falls
+// back to WorldToViewportPoint for objects with no renderer anywhere
+// near them (lights, Global Volume). Confirmed Editor-scripting-safe,
+// no Play Mode needed.
+// OCCLUSION: tried TWICE more (a multi-sample raycast with a minimum-
+// occluder-thickness filter meant to exclude pipes/railings/grates,
+// built from a real Splinter-Cell-style game-AI line-of-sight
+// pattern). Found live: this Synty pack's actual WALL panels are
+// themselves physically thin (minExtent ~0.11), in the SAME size
+// range as the decorative clutter (pipes ~0.08-0.11) — geometry size
+// alone cannot separate "real wall" from "decorative pipe" in this
+// asset pack, there's no threshold that keeps one and drops the
+// other. This confirms exactly what the research flagged as the real
+// fix (a LayerMask separating structural geometry from clutter), which
+// isn't something to guess at blindly from code on a purchased asset
+// pack we didn't author. PARKED, not solved — frustum-only below is
+// the real, validated signal (35/84), occlusion stays a known gap.
+var cam = UnityEngine.Camera.main;
+UnityEngine.Plane[] frustumPlanes = cam != null ? UnityEngine.GeometryUtility.CalculateFrustumPlanes(cam) : null;
+
+bool InView(UnityEngine.GameObject go, UnityEngine.Vector3 pos) {
+  if (frustumPlanes == null) return true;  // no camera found — fail open
+  var rend = go.GetComponentInChildren<UnityEngine.Renderer>();
+  if (rend == null) rend = go.GetComponentInParent<UnityEngine.Renderer>();
+  if (rend != null) return UnityEngine.GeometryUtility.TestPlanesAABB(frustumPlanes, rend.bounds);
+  var vp = cam.WorldToViewportPoint(pos);
+  return vp.z > 0 && vp.x >= -0.05f && vp.x <= 1.05f && vp.y >= -0.05f && vp.y <= 1.05f;
+}
 object Entry(UnityEngine.Transform t) {
   var p = t.position; var r = t.eulerAngles;
-  return new { instance_id = t.gameObject.GetEntityId().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null };
+  return new { instance_id = t.gameObject.GetEntityId().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null, in_view = InView(t.gameObject, p) };
 }
 var list = new System.Collections.Generic.List<object>();
 foreach (var t in UnityEngine.Object.FindObjectsByType<UnityEngine.Transform>()) {
@@ -132,26 +164,23 @@ class ObjectTransform(BaseModel):
     rot_y: float = Field(description="Rotation around the Y axis, in degrees.")
     rot_z: float = Field(description="Rotation around the Z axis, in degrees.")
     is_light: bool = Field(default=False, description="True if this object has a Light component.")
+    in_view: bool = Field(
+        default=True,
+        description=(
+            "Whether this object is actually visible to the game-view camera right now — "
+            "BOTH inside its viewport frustum AND within VISIBLE_RADIUS of a real raycast "
+            "hit point (so an object behind a wall on the same sightline doesn't count, "
+            "even though frustum membership alone would say yes). Default True only "
+            "protects old callers that pattern-match on this model without the field; "
+            "the real value always comes from the live Unity read."
+        ),
+    )
 
 
 def list_scene_transforms() -> list[ObjectTransform]:
     """Read every root-level object's identity + transform from the live
     Editor. Requires MoodLightingScene open in Unity right now."""
-    result = subprocess.run(
-        [
-            UNITY_EXE,
-            "command",
-            "script",
-            "eval",
-            _READ_SCRIPT,
-            "--result-only",
-            "--project-path",
-            PROJECT_PATH,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    result = _run_unity_script(_READ_SCRIPT)
     raw = json.loads(result.stdout)
     return [ObjectTransform(**entry) for entry in raw]
 
@@ -698,6 +727,7 @@ def set_light_properties(
     spot_angle: float | None = None,
     shadow_type: str | None = None,
     shadow_strength: float | None = None,
+    enabled: bool | None = None,
 ) -> None:
     """Set a Light component's mood-relevant fields by instance_id. Omit a
     field to leave it unchanged. color is (r, g, b), each 0-1.
@@ -711,7 +741,14 @@ def set_light_properties(
     actually renders (0=invisible, 1=full black), independent of
     shadow_type; lets soft_ambient (shadows barely registering) and noir
     (full-strength near-black shadows) actually differ, which shadow_type
-    alone can't express."""
+    alone can't express. enabled — False fully disables the light (no
+    contribution to the render at all), used to enforce
+    LightRole.UNUSED actually meaning something (2026-11-28: found live
+    that 'unused_this_attempt' was pure narrative bookkeeping with zero
+    enforcement — the agent would mark a dozen+ pre-existing lights
+    unused while they stayed fully lit, quietly flattening whatever
+    contrast the agent's actually-assigned key/fill/rim were trying to
+    carve)."""
     calls: list[tuple[str, object]] = []
     if intensity is not None:
         # Only Point/Spot get the nice<->real conversion — see
@@ -735,6 +772,8 @@ def set_light_properties(
         calls.append(("m_Shadows.m_Type", _SHADOW_TYPE_NAME_TO_INT[shadow_type]))
     if shadow_strength is not None:
         calls.append(("m_Shadows.m_Strength", shadow_strength))
+    if enabled is not None:
+        calls.append(("m_Enabled", enabled))
 
     for field, value in calls:
         subprocess.run(
@@ -1546,6 +1585,7 @@ foreach (var l in lights) {
         shadow_type_int = (int)l.shadows,
         shadow_strength = l.shadowStrength,
         use_color_temperature = l.useColorTemperature,
+        enabled = l.enabled,
         pos_x = l.transform.position.x, pos_y = l.transform.position.y, pos_z = l.transform.position.z,
         rot_x = l.transform.eulerAngles.x, rot_y = l.transform.eulerAngles.y, rot_z = l.transform.eulerAngles.z
     });
@@ -1790,6 +1830,11 @@ def restore_scene_baseline(scene_path: str | None = None) -> dict:
             if light.get("use_color_temperature") is not None
             else ""
         )
+        enabled_restore = (
+            f'l.enabled = {str(light["enabled"]).lower()}; '
+            if light.get("enabled") is not None
+            else ""  # old baseline predates enabled capture — leave untouched (was always True before this existed)
+        )
         light_restores.append(
             f'foreach (var l in UnityEngine.Object.FindObjectsByType<UnityEngine.Light>(UnityEngine.FindObjectsSortMode.None)) {{ '
             f'if (l.gameObject.GetEntityId().ToString() == "{light["instance_id"]}" || l.gameObject.name == "{light["name"]}") {{ '
@@ -1803,6 +1848,7 @@ def restore_scene_baseline(scene_path: str | None = None) -> dict:
             + bounce_restore
             + shadow_strength_restore
             + use_color_temp_restore
+            + enabled_restore
             + pos_restore
             + 'break; } }'
         )

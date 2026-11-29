@@ -2871,3 +2871,118 @@ per-attempt.
 
 **Also unresolved:** `post_apocalyptic` on the Synty scene (FAIL 5/10,
 genuine, separate from both guardrail bugs above).
+
+## 2026-11-28: spatial trust diagnosed + fixed, unused lights actually disabled now, occlusion parked honestly
+
+Eran raised two concrete doubts about the richer-scene pipeline: (1)
+is the spatial agent's advisory context actually grounded in what the
+camera sees, or could it be polluted by off-camera geometry (the
+slowness on this scene made him suspicious), and (2) is `horror`'s dull
+result because the agent is just retuning existing lights instead of
+building something new. Both were real, verified with evidence before
+touching anything, not assumed.
+
+**#1, verified real:** `list_scene_transforms()` was feeding **84
+objects** — every meaningful object in the WHOLE scene — to both the
+lighting agent (every attempt) and the spatial agent (once, cached),
+with zero camera-visibility filtering. Measured with
+`Camera.WorldToViewportPoint` per object: only **35 of 84 are actually
+in view**; the other 49 are lights/props in completely different rooms
+of the same multi-room facility, fed to both agents indistinguishably
+from what's on screen.
+
+**#2, real but a different mechanism than guessed:** `horror`'s
+attempt log showed the agent DID build a real composition (key/rim/
+fill assigned with real intensity/color/range changes, not lazy reuse)
+— but it marked ~15 other pre-existing lights `unused_this_attempt`,
+and that enum value had **zero enforcement anywhere in the codebase**
+(confirmed: one reference total, the enum definition itself). Those
+~15 dim warm practicals (intensity 0.2-0.3) stayed fully lit regardless
+of the agent's stated intent, quietly flattening the stark 3-light
+composition it thought it was building.
+
+**Fix #2 (cheap, shipped first):** made `unused_this_attempt` actually
+disable the light (`set_light_properties(..., enabled=False)`,
+`m_Enabled` field), wired right after role assignments are parsed,
+before guardrails/judge. Added `enabled` to both
+`capture_scene_baseline()`'s capture script and
+`restore_scene_baseline()`'s restore script, so the EXISTING per-
+attempt reset cycle naturally re-enables everything for the next
+attempt — no new reset mechanism needed, rides the one the project
+already had. Deleted the Synty scene's stale pre-this-fix baseline
+JSON so the next run captures fresh with `enabled` included.
+
+**Verified live + visually, not just by score.** Re-ran `horror`:
+PASS 6/10 (same number as before), but `vision_analyze` on the actual
+result image confirmed a REAL change — near-black room, isolated
+glowing control-room accents, genuine contrast, reads as an
+abandoned/ominous control room, nothing like the flat evenly-lit
+"dull as hell" result before. The judge's own axes also shifted in a
+telling way: `shadow_structure=4` is now the specific weak point (key
+reads as "a localized pool," judge wants it repositioned to rake
+across the room), not a generic "mediocre everything" — a real,
+specific, actionable gap instead of a vague one. `content_ceiling_note`
+also flagged something separate and real: this room has baked-in
+emissive strips/panels architecturally limiting how "expansive" the
+lighting can feel — scene content, not a lighting bug.
+
+**#1's fix took 4 iterations, 3 of them real failures, reported
+honestly rather than hidden:**
+1. Dispatched 5 parallel research subagents (one search each) on:
+   `Renderer.isVisible`/`OnBecameVisible`, `GeometryUtility`
+   frustum+bounds testing, Unity's baked Occlusion Culling system,
+   game-AI line-of-sight patterns, and existing GitHub solutions.
+   Findings: `Renderer.isVisible` is frustum-ish with shadow-pass false
+   positives and needs a live render loop — doesn't fit one-shot
+   `script eval` calls. `GeometryUtility.TestPlanesAABB` against
+   `Renderer.bounds` is a real, Editor-scripting-safe upgrade over a
+   pivot-point check (catches partial visibility). Unity's real baked
+   Occlusion Culling is conceptually the correct answer but has no API
+   to query "is point P visible from camera C" without an actual
+   rendered frame, and needs manual static-flag triage of a purchased
+   scene's geometry — not viable here. No mature open-source package
+   does real occlusion headlessly. The actually-useful finding: a
+   Splinter-Cell-style game-AI line-of-sight pattern (gamedev.
+   stackexchange, well-established) — LayerMask out decorative clutter
+   from raycasts, and multi-sample-points-with-threshold instead of one
+   ray to the pivot.
+2. **Attempt 1** (Eran's own proposed mechanism): raycast-grid hit
+   points + radius-proximity check. Collapsed to 3/84 — lights float
+   in open space away from walls, so proximity-to-a-surface-hit-point
+   is a bad proxy for light visibility specifically, even though it's
+   fine for wall-mounted props.
+3. **Attempt 2**: direct per-object line-of-sight raycast instead.
+   Collapsed to 2/84 — this Synty interior is dense with small
+   occluding geometry (pipes, railings, fixture housings) that blocks
+   a literal straight line to objects a human would call plainly
+   visible.
+4. **Attempt 3** (the researched design): `TestPlanesAABB` against
+   `Renderer.bounds` + multi-sample raycast + a minimum-occluder-
+   thickness filter meant to exclude thin clutter. Still collapsed to
+   5/84. Root-caused by direct inspection (not more guessing): this
+   asset pack's actual WALL panels are THEMSELVES physically thin
+   (`minExtent≈0.11`), in the SAME size range as decorative pipes
+   (`≈0.08-0.11`) — geometry size alone cannot separate "real wall"
+   from "decorative clutter" in this specific pack. This confirms
+   exactly what the research flagged as the real fix (a LayerMask
+   separating structural from decorative geometry), which isn't
+   something to guess at blindly from code on a purchased asset pack.
+5. **Shipped**: frustum-only (`TestPlanesAABB`/`Renderer.bounds`,
+   falls back to `WorldToViewportPoint` for objects with no nearby
+   renderer), validated at 35/84, wired into `list_scene_transforms()`
+   (new `in_view: bool` field, default `True` for old callers),
+   `get_scene_context()` (tags each object `[IN VIEW]`/`[off-camera]`,
+   instructs the agent to prioritize in-view objects), and
+   `spatial_agent.py`'s prompt + instructions (anchors MUST come from
+   `in_view=YES` objects). Deleted the Synty scene's stale pre-fix
+   spatial breakdown cache so the next run recomputes with this
+   context. Occlusion refinement is PARKED, honestly unsolved, not
+   quietly dropped — needs actual per-asset layer tagging, a real
+   authoring task, not a code-only fix.
+
+**Discipline note:** 2 of the 4 occlusion attempts were real
+failures, verified and reported as failures before trying the next
+approach, not silently abandoned or hidden behind the eventual working
+version. The shipped result (frustum-only) is honestly a smaller win
+than hoped (occlusion would be better), but it's real, measured, and
+true — a 0-to-35/84 improvement, not a 0-to-84 one.

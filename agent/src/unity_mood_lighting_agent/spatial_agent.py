@@ -89,7 +89,12 @@ spatial_agent = Agent(
         "You are given a Unity scene's real bounding box, every object's "
         "name/instance_id/position, and a camera screenshot. Your ONLY "
         "job is spatial analysis — you have NO tools, you never move "
-        "anything. Identify 3-6 good candidate anchor points for FUTURE "
+        "anything. Each object is tagged in_view=YES/no — this can be a "
+        "big, multi-room scene where most of the object list is NOT in "
+        "the current shot; your anchors MUST be chosen from in_view=YES "
+        "objects (cross-check against the screenshot — an anchor the "
+        "camera can't actually see is useless for lighting THIS shot). "
+        "Identify 3-6 good candidate anchor points for FUTURE "
         "lighting decisions, spanning DIFFERENT parts of the room (not "
         "all clustered in one corner). For each, describe its geometric "
         "traits only — compact/isolated vs large/central vs near a wall "
@@ -129,12 +134,18 @@ async def ensure_spatial_breakdown(scene_path: str) -> SpatialBreakdown:
     scene = list_scene_transforms()
     bounds = get_scene_bounds()
     lines = [
-        f"- {o.name} (instance_id={o.instance_id}, is_light={o.is_light}): "
+        f"- {o.name} (instance_id={o.instance_id}, is_light={o.is_light}, "
+        f"in_view={'YES' if o.in_view else 'no, off-camera'}): "
         f"pos=({o.pos_x:.2f}, {o.pos_y:.2f}, {o.pos_z:.2f})"
         for o in scene
     ]
     scene_context = (
-        "Scene objects:\n" + "\n".join(lines) + "\n\n"
+        "Scene objects (in_view=YES means actually visible from the "
+        "camera right now — this is a big, multi-room scene, most "
+        "objects are NOT in the current shot; strongly prefer in_view "
+        "objects for your anchor suggestions, an off-camera anchor is "
+        "useless for THIS shot even if geometrically interesting):\n"
+        + "\n".join(lines) + "\n\n"
         f"Scene bounding box: x [{bounds.min_x:.1f}, {bounds.max_x:.1f}], "
         f"y [{bounds.min_y:.1f}, {bounds.max_y:.1f}], "
         f"z [{bounds.min_z:.1f}, {bounds.max_z:.1f}], diagonal={bounds.diagonal:.1f}"

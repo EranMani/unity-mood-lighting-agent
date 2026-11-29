@@ -1,53 +1,53 @@
 {
-  "reasoning": "The room is long and segmented, with a strong central table, a rear wall/ceiling feature above it, a left doorway/service area, a right wall console zone, and a deep back corridor toward the far end. Good anchor points should cover these distinct zones and offer space for lights outside nearby geometry.",
+  "reasoning": "The shot shows a compact central table area with clear open space above it, plus surrounding wall structures and side alcoves that give several distinct places for a light to sit without intersecting geometry. The visible scene is mostly centered on the table, with secondary opportunities along the left doorway, right wall panel area, and the rear corridor/opening. I chose anchors only from in-view objects and spread them across the visible room.",
   "anchors": [
     {
-      "anchor_object": "Point Light (100)",
-      "anchor_name": "Point Light (100)",
-      "traits": "Compact object near the center of the room, directly above the main table with open space around it; suitable for a dominant overhead placement without clipping nearby surfaces.",
-      "suggested_light_position_x": 4.37,
-      "suggested_light_position_y": 3.8,
-      "suggested_light_position_z": 3.29
+      "anchor_object": "568105584919217820",
+      "anchor_name": "Point Light (9)",
+      "traits": "Compact object near the central table zone; plenty of open space around it for a nearby light, good as a local center anchor.",
+      "suggested_light_position_x": 0.45,
+      "suggested_light_position_y": 2.2,
+      "suggested_light_position_z": -7.1
     },
     {
-      "anchor_object": "Point Light (95)",
-      "anchor_name": "Point Light (95)",
-      "traits": "Central rear-zone marker on the room axis, near the back half of the space with clear floor/ceiling separation; good for a broad placement covering the rear seating area.",
-      "suggested_light_position_x": -0.04,
-      "suggested_light_position_y": 3.2,
-      "suggested_light_position_z": 13.5
+      "anchor_object": "568105584919224464",
+      "anchor_name": "Reflection Probe",
+      "traits": "Small, isolated object slightly left of center; sits in a relatively open volume with room for a light offset above/aside it.",
+      "suggested_light_position_x": -2.1,
+      "suggested_light_position_y": 2.8,
+      "suggested_light_position_z": -6.2
     },
     {
-      "anchor_object": "Point Light (86)",
-      "anchor_name": "Point Light (86)",
-      "traits": "Near the right wall and upper edge of the room footprint, with adjacent wall-mounted structure and some open side space; good for a side-mounted anchor along the right-hand zone.",
-      "suggested_light_position_x": 16.0,
-      "suggested_light_position_y": 3.3,
-      "suggested_light_position_z": -9.01
+      "anchor_object": "568105584919221172",
+      "anchor_name": "Point Light (38)",
+      "traits": "Left-mid visible anchor in a more open side area; near a transition between the main room and the left passage, with side space available.",
+      "suggested_light_position_x": -7.1,
+      "suggested_light_position_y": 2.3,
+      "suggested_light_position_z": -19.1
     },
     {
-      "anchor_object": "Point Light (24)",
-      "anchor_name": "Point Light (24)",
-      "traits": "Left-side mid-room anchor close to the wall/entry side, offset from the central table cluster; useful where a light can sit laterally without interfering with the main central mass.",
-      "suggested_light_position_x": -14.8,
-      "suggested_light_position_y": 3.0,
-      "suggested_light_position_z": -7.29
+      "anchor_object": "568105584919208836",
+      "anchor_name": "Point Light (21)",
+      "traits": "Central-back visible anchor along the rear passage line; relatively isolated with open floor space around it for a light placed just off-axis.",
+      "suggested_light_position_x": 0.55,
+      "suggested_light_position_y": 2.9,
+      "suggested_light_position_z": -15.4
     },
     {
-      "anchor_object": "Point Light (35)",
-      "anchor_name": "Point Light (35)",
-      "traits": "Deep back-left corridor anchor in a long, narrow section near the far boundary; geometry is more constrained here, so a light can tuck just off the wall line to reach that distant zone.",
-      "suggested_light_position_x": -20.5,
-      "suggested_light_position_y": 3.2,
-      "suggested_light_position_z": -26.84
+      "anchor_object": "568105584919217196",
+      "anchor_name": "Point Light (72)",
+      "traits": "Right-side visible anchor in a denser wall-edge zone; close to the room boundary, so a light can sit just outside the wall line for a side placement.",
+      "suggested_light_position_x": 15.8,
+      "suggested_light_position_y": 2.8,
+      "suggested_light_position_z": -18.2
     },
     {
-      "anchor_object": "Point Light (121)",
-      "anchor_name": "Point Light (121)",
-      "traits": "Far back-right boundary point near the end of the room, separated from the center by a long span; good for an endpoint anchor that covers the far corridor side.",
-      "suggested_light_position_x": 24.5,
-      "suggested_light_position_y": 3.0,
-      "suggested_light_position_z": -32.52
+      "anchor_object": "568105584919222918",
+      "anchor_name": "Point Light (129)",
+      "traits": "Far-right rear visible anchor near the outer edge of the shot; good for a light positioned nearby in the open space in front of that wall section.",
+      "suggested_light_position_x": 15.9,
+      "suggested_light_position_y": 2.7,
+      "suggested_light_position_z": -38.2
     }
   ]
 }

@@ -263,7 +263,13 @@ agent = Agent(
         "requested mood. You get the scene's objects (position, rotation, "
         "and for lights: intensity/color/color temperature) plus a "
         "screenshot of the current Game view — use the image to actually "
-        "see the space, not just the numbers.\n\n"
+        "see the space, not just the numbers. Each object is tagged [IN "
+        "VIEW] or [off-camera, not currently visible] — this is a big "
+        "scene with many rooms, and most of the object list is NOT what "
+        "you're looking at right now. Prioritize IN VIEW objects for your "
+        "actual key/fill/rim choices; an off-camera light can still be "
+        "relevant (e.g. bounce into frame) but treat that as the "
+        "exception, not the default.\n\n"
         "SCOPE: lighting and rendering ONLY (lights, color grading, "
         "vignette, fog). No geometry/props/decorations. If a mood implies "
         "objects the scene lacks, sell the FEELING through atmosphere — "
@@ -436,7 +442,8 @@ def get_scene_context() -> str:
     ALREADY applied lets it reason about cumulative effect instead."""
     scene = list_scene_transforms()
     transforms_section = "\n".join(
-        f"- {o.name} (instance_id={o.instance_id}): "
+        f"- {o.name} (instance_id={o.instance_id}) "
+        f"[{'IN VIEW' if o.in_view else 'off-camera, not currently visible'}]: "
         f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), "
         f"rot=({o.rot_x}, {o.rot_y}, {o.rot_z})"
         + (
