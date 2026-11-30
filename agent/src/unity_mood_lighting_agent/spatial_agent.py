@@ -36,11 +36,13 @@ cache is guaranteed to already exist on disk.
 
 import json
 import os
+import re
 
 from agents import Agent, Runner
 from pydantic import BaseModel, Field
 
 from unity_mood_lighting_agent.unity_bridge import (
+    BOUNDS_VOLUME_PROMPT_FLOOR,
     capture_game_view,
     get_scene_bounds,
     image_to_data_url,
@@ -109,15 +111,42 @@ spatial_agent = Agent(
 )
 
 
-def load_cached_spatial_breakdown(scene_path: str) -> SpatialBreakdown | None:
+def load_cached_spatial_breakdown(scene_path: str, live_scene: list | None = None) -> SpatialBreakdown | None:
     """Pure sync disk read, NEVER calls the agent — safe to call from
     inside agent.py's sync get_scene_context(). Returns None if no cache
-    exists yet (ensure_spatial_breakdown() hasn't run for this scene)."""
+    exists yet (ensure_spatial_breakdown() hasn't run for this scene).
+
+    live_scene (2026-11-29, Eran's call): re-resolves every cached
+    anchor's instance_id against the LIVE scene by name before handing it
+    back. Found live via trace inspection: Unity's instance ids are NOT
+    stable across editor sessions/domain reloads, but this cache is
+    written once and kept forever with no expiry — a genuinely stale id
+    was being fed to the agent as an aim_at_target, guaranteed to fail
+    ("no object with instance_id or name '...' found in the scene") on
+    every single attempt until someone manually deleted the cache file.
+    Pass the caller's own already-fetched list_scene_transforms() result
+    when one is on hand (agent.py/main.py both call it nearby already)
+    to avoid a redundant live Unity query; omit to let this function
+    fetch its own (acceptable for the few call sites with nothing handy).
+    """
     path = _spatial_path_for_scene(scene_path)
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
-        return SpatialBreakdown(**json.load(f))
+        breakdown = SpatialBreakdown(**json.load(f))
+    scene = live_scene if live_scene is not None else list_scene_transforms()
+    live_by_name = {o.name: o.instance_id for o in scene}
+    resolved_anchors = []
+    for a in breakdown.anchors:
+        live_id = live_by_name.get(a.anchor_name)
+        if live_id is None:
+            print(f"[spatial] dropping stale cached anchor '{a.anchor_name}' (instance_id={a.anchor_object}) — no longer in the live scene")
+            continue
+        if live_id != a.anchor_object:
+            print(f"[spatial] healed stale anchor '{a.anchor_name}': cached id {a.anchor_object} -> live id {live_id}")
+            a = a.model_copy(update={"anchor_object": live_id})
+        resolved_anchors.append(a)
+    return breakdown.model_copy(update={"anchors": resolved_anchors})
 
 
 async def ensure_spatial_breakdown(scene_path: str) -> SpatialBreakdown:
@@ -133,11 +162,26 @@ async def ensure_spatial_breakdown(scene_path: str) -> SpatialBreakdown:
 
     scene = list_scene_transforms()
     bounds = get_scene_bounds()
+    # 2026-11-29, Eran's call, same stopgap as agent.py's get_scene_context(): list_scene_transforms()
+    # now correctly recurses to real collider-bearing geometry, which on this Synty scene means
+    # thousands of objects instead of a handful. Filtered to in_view + deduped by base name (Unity's
+    # auto " (N)" suffix stripped) for the same reason — 50-180 identical floor/wall tiles of one
+    # prop add no new anchor opportunity beyond the first instance.
+    seen_base_names: set[str] = set()
+    deduped_scene = []
+    for o in scene:
+        if not o.is_light and o.bounds_volume < BOUNDS_VOLUME_PROMPT_FLOOR:
+            continue
+        base_name = re.sub(r" \(\d+\)$", "", o.name)
+        if base_name in seen_base_names:
+            continue
+        seen_base_names.add(base_name)
+        deduped_scene.append(o)
     lines = [
         f"- {o.name} (instance_id={o.instance_id}, is_light={o.is_light}, "
         f"in_view={'YES' if o.in_view else 'no, off-camera'}): "
         f"pos=({o.pos_x:.2f}, {o.pos_y:.2f}, {o.pos_z:.2f})"
-        for o in scene
+        for o in deduped_scene
     ]
     scene_context = (
         "Scene objects (in_view=YES means actually visible from the "

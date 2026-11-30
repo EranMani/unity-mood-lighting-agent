@@ -59,13 +59,21 @@ def _run_unity_script(script: str) -> subprocess.CompletedProcess:
 # Rule (locked in live with Eran after finding "Wall" had zero colliders
 # anywhere, only its individual prop children did — aiming/raycasting at
 # root-only objects silently missed real geometry):
-#   - For each ROOT object: if it or any descendant has a Collider, emit
-#     one entry per DIRECT CHILD of that root that itself has a Collider
-#     (or the root itself, if the collider sits directly on the root with
-#     no container level) — this is "one level below root," not the
-#     absolute top, since collapsing a whole prop-container (e.g. "Asset"
-#     holding 16 distinct props) to one point would throw away real,
-#     individually meaningful objects.
+#   - For each ROOT object: if it or any descendant has a Collider, walk
+#     DOWN each branch recursively and emit the FIRST collider-bearing node
+#     found along that branch (stop descending once found, so a leaf mesh's
+#     own non-collider children never get enumerated separately).
+#     2026-11-29, Eran's call, found live via trace inspection: an earlier
+#     version of this rule only checked ONE level below root (direct
+#     children), which works when a container holds props directly, but
+#     silently emits ZERO entries for an entire subtree when real geometry
+#     sits 2+ levels deep behind a grouping transform with no collider of
+#     its own (confirmed: Physics.RaycastAll in the aim-at guardrail hits
+#     real nested props like "SM_Prop_Console_03" that this listing never
+#     surfaced to the agent at all, because they were 2 levels under a
+#     collider-less root). Recursing to the shallowest collider-bearing
+#     node per branch (not a fixed depth) generalizes the same intent
+#     correctly regardless of how deep an asset pack nests things.
 #   - Second rule, same shape, for Light components specifically (found
 #     live: a root named "Light" had NO Light component itself, just 2
 #     Point Light children — set_light_properties failed on it with
@@ -93,6 +101,10 @@ bool HasColliderAnywhere(UnityEngine.Transform t) {
     if (d.gameObject.GetComponent<UnityEngine.Collider>() != null) return true;
   }
   return false;
+}
+void CollectColliderBearers(UnityEngine.Transform t, System.Collections.Generic.List<UnityEngine.Transform> acc) {
+  if (t.gameObject.GetComponent<UnityEngine.Collider>() != null) { acc.Add(t); return; }
+  foreach (UnityEngine.Transform child in t) CollectColliderBearers(child, acc);
 }
 // in_view (2026-11-28, built from research after 2 broken hand-rolled
 // attempts — see docs/mood-test-results.md for the full history).
@@ -126,18 +138,33 @@ bool InView(UnityEngine.GameObject go, UnityEngine.Vector3 pos) {
   var vp = cam.WorldToViewportPoint(pos);
   return vp.z > 0 && vp.x >= -0.05f && vp.x <= 1.05f && vp.y >= -0.05f && vp.y <= 1.05f;
 }
+// bounds_volume (2026-11-29, Eran's call): real-world bounding-box volume (world units cubed),
+// encapsulating every Renderer under this object. Used ONLY downstream in Python to decide what's
+// worth printing in a per-attempt prompt (big = real lighting-composition relevance, e.g. a table/
+// console/wall vs tiny desk clutter like a name tag or sticky note) — NOT used here to exclude
+// anything from this listing itself, tool-call resolution still needs to find ANY real object by
+// name/id regardless of size. Measured live on this scene: real furniture/structural props cluster
+// at volume 5-200+, decorative clutter at 0.001-0.01, continuous curve in between (not a clean gap,
+// a judgment-call threshold), confirmed via direct measurement, not guessed.
+float BoundsVolume(UnityEngine.GameObject go) {
+  var rends = go.GetComponentsInChildren<UnityEngine.Renderer>();
+  if (rends.Length == 0) return 0f;
+  var b = rends[0].bounds;
+  foreach (var r in rends) b.Encapsulate(r.bounds);
+  return b.size.x * b.size.y * b.size.z;
+}
 object Entry(UnityEngine.Transform t) {
   var p = t.position; var r = t.eulerAngles;
-  return new { instance_id = t.gameObject.GetEntityId().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null, in_view = InView(t.gameObject, p) };
+  return new { instance_id = t.gameObject.GetEntityId().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null, in_view = InView(t.gameObject, p), bounds_volume = BoundsVolume(t.gameObject) };
 }
 var list = new System.Collections.Generic.List<object>();
 foreach (var t in UnityEngine.Object.FindObjectsByType<UnityEngine.Transform>()) {
   if (t.parent != null) continue;
   if (HasColliderAnywhere(t)) {
     if (t.gameObject.GetComponent<UnityEngine.Collider>() != null) { list.Add(Entry(t)); continue; }
-    foreach (UnityEngine.Transform child in t) {
-      if (child.gameObject.GetComponent<UnityEngine.Collider>() != null) list.Add(Entry(child));
-    }
+    var bearers = new System.Collections.Generic.List<UnityEngine.Transform>();
+    CollectColliderBearers(t, bearers);
+    foreach (var b in bearers) list.Add(Entry(b));
     continue;
   }
   if (t.gameObject.GetComponent<UnityEngine.Light>() != null) { list.Add(Entry(t)); continue; }
@@ -175,11 +202,35 @@ class ObjectTransform(BaseModel):
             "the real value always comes from the live Unity read."
         ),
     )
+    bounds_volume: float = Field(
+        default=0.0,
+        description=(
+            "Real-world bounding-box volume (world units cubed) across every Renderer under "
+            "this object, 0.0 for objects with no renderer (lights, empty containers). Used "
+            "downstream to decide prompt-worthiness, not a constraint on tool calls."
+        ),
+    )
+
+
+# Minimum real-world bounding-box volume (world units cubed) for a non-light object to be worth
+# printing in a per-attempt prompt (2026-11-29, Eran's call). Shared here (not in agent.py) since
+# both agent.py's get_scene_context() and spatial_agent.py's ensure_spatial_breakdown() need it and
+# spatial_agent.py can't import from agent.py (circular). Calibrated against real measured examples
+# on this scene, not guessed: furniture/structural props (tables, consoles, walls, racks) cluster at
+# volume 5-200+, decorative desk clutter (name tags, sticky notes, ashtrays) at 0.001-0.01 — a
+# continuous curve, not a clean gap, so this is a deliberate judgment-call cutoff, not a discovered
+# boundary. 0.5 keeps ~130 distinct in-view props on this scene (down from 1,583 raw in-view
+# non-lights), still keeping genuine furniture/racks/walls, losing posters/cable piles/surgical
+# tools/rations/signs that have no real lighting-composition relevance.
+BOUNDS_VOLUME_PROMPT_FLOOR = 0.5
 
 
 def list_scene_transforms() -> list[ObjectTransform]:
-    """Read every root-level object's identity + transform from the live
-    Editor. Requires MoodLightingScene open in Unity right now."""
+    """Read every scene object's identity + transform from the live
+    Editor, root objects plus the shallowest collider/Light-bearing
+    descendant along each branch (see _READ_SCRIPT's module comment for
+    the exact rule) — not root-only. Requires MoodLightingScene open in
+    Unity right now."""
     result = _run_unity_script(_READ_SCRIPT)
     raw = json.loads(result.stdout)
     return [ObjectTransform(**entry) for entry in raw]
@@ -547,7 +598,7 @@ def check_frame_contrast(image_path: str) -> FrameContrast:
     that is not near-black (passes visibility) but is still flat/uniform,
     with no real difference between its brightest and darkest regions.
     Only meaningful for moods that actually call for high contrast —
-    main.py gates this on mood_breakdown.target_contrast == 'high', a
+    main.py gates this on mood_breakdown.requires_high_contrast, a
     low-contrast mood (soft_ambient, etc.) is SUPPOSED to be flat and
     should never be rejected by this."""
     p10, p90 = _frame_percentiles(image_path, (10, 90))
