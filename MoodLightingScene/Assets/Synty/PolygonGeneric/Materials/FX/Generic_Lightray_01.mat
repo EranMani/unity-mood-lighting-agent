@@ -19,7 +19,7 @@ Material:
   - _EMISSION
   - _GLOSSYREFLECTIONS_OFF
   - _SPECULARHIGHLIGHTS_OFF
-  m_LightmapFlags: 3
+  m_LightmapFlags: 11
   m_EnableInstancingVariants: 0
   m_DoubleSidedGI: 0
   m_CustomRenderQueue: -1
@@ -90,6 +90,7 @@ Material:
     - _Parallax: 0.02
     - _QueueControl: 0
     - _QueueOffset: 0
+    - _ScreenSpaceReflectionsContributeTransparent: 1
     - _SmoothnessTextureChannel: 0
     - _Soft_Distance: 1
     - _Soft_Power: 1.09
@@ -100,6 +101,7 @@ Material:
     - _UVSec: 0
     - _Use_View_Edge_Compensation: 1
     - _ViewEdgePower: 1
+    - _WritesColor: 1
     - _ZTest: 4
     - _ZWrite: 0
     - _ZWriteControl: 0
@@ -123,7 +125,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 10
+  version: 11
 --- !u!114 &5321743710325945491
 MonoBehaviour:
   m_ObjectHideFlags: 11

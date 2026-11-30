@@ -25,7 +25,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 10
+  version: 11
 --- !u!21 &2100000
 Material:
   serializedVersion: 8
@@ -109,6 +109,7 @@ Material:
     - _Cull: 0
     - _Distortionscale: 11.8
     - _DstBlend: 10
+    - _DstBlendAlpha: 10
     - _Enable_Camera_Fade: 0
     - _Enable_Emission: 0
     - _Enable_Soft_Particles: 0
@@ -121,6 +122,7 @@ Material:
     - _Soft_Distance: 0.03
     - _Soft_Power: 0
     - _SrcBlend: 1
+    - _SrcBlendAlpha: 1
     - _Surface: 1
     - _Use_View_Edge_Compensation: 1
     - _View_Edge_Power: 1

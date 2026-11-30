@@ -15,15 +15,15 @@ RenderSettings:
   m_ObjectHideFlags: 0
   serializedVersion: 10
   m_Fog: 1
-  m_FogColor: {r: 0.18565, g: 0.21394, b: 0.26415, a: 1}
+  m_FogColor: {r: 0.16, g: 0.19, b: 0.24, a: 1}
   m_FogMode: 1
-  m_FogDensity: 0.06
-  m_LinearFogStart: 17.68
-  m_LinearFogEnd: 86.31
+  m_FogDensity: 0.09
+  m_LinearFogStart: 6.5
+  m_LinearFogEnd: 16.5
   m_AmbientSkyColor: {r: 0.212, g: 0.227, b: 0.259, a: 1}
   m_AmbientEquatorColor: {r: 0.114, g: 0.125, b: 0.133, a: 1}
   m_AmbientGroundColor: {r: 0.047, g: 0.043, b: 0.035, a: 1}
-  m_AmbientIntensity: 1
+  m_AmbientIntensity: 0.04
   m_AmbientMode: 0
   m_SubtractiveShadowColor: {r: 1, g: 1, b: 1, a: 1}
   m_SkyboxMaterial: {fileID: 2100000, guid: 5130eaa053172a44c9c1e95f63970ddc, type: 2}
@@ -323,7 +323,7 @@ Camera:
   m_ShutterSpeed: 8.79
   m_Aperture: 10.32
   m_FocusDistance: 45.67
-  m_FocalLength: 30.531776
+  m_FocalLength: 17.555641
   m_BladeCount: 3
   m_Curvature: {x: 2, y: 11}
   m_BarrelClipping: 0.25
@@ -336,9 +336,9 @@ Camera:
     y: 0
     width: 1
     height: 1
-  near clip plane: 10.9
-  far clip plane: 1154.6
-  field of view: 34
+  near clip plane: 0.01
+  far clip plane: 993.9
+  field of view: 56
   orthographic: 0
   orthographic size: 5.54
   m_Depth: -1
@@ -364,13 +364,13 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 452076700}
   serializedVersion: 2
-  m_LocalRotation: {x: 0.068180874, y: -0.9149791, z: 0.22369991, w: 0.3288206}
-  m_LocalPosition: {x: 13.51, y: 6.39, z: 7.19}
+  m_LocalRotation: {x: 0.0034053358, y: -0.8758194, z: 0.06663742, w: 0.47800446}
+  m_LocalPosition: {x: 7.41, y: 0.05, z: -2.11}
   m_LocalScale: {x: 1.1856, y: 0.8195816, z: 1.1856}
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 0}
-  m_LocalEulerAnglesHint: {x: 27.013, y: -140.12, z: 1.437}
+  m_LocalEulerAnglesHint: {x: 6.891, y: -122.55, z: 3.334}
 --- !u!114 &452076704
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -503,7 +503,7 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 507586010}
   serializedVersion: 2
-  m_LocalRotation: {x: 0.25101858, y: -0.83182144, z: 0.33249444, w: 0.3667564}
+  m_LocalRotation: {x: 0.25101858, y: -0.8318214, z: 0.33249447, w: 0.36675638}
   m_LocalPosition: {x: -1.2792959, y: 3.6360922, z: 7.8754816}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
@@ -546,7 +546,7 @@ Light:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 507586010}
-  m_Enabled: 1
+  m_Enabled: 0
   serializedVersion: 13
   m_Type: 2
   m_Color: {r: 1, g: 1, b: 1, a: 1}
@@ -712,7 +712,7 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1038847581}
   serializedVersion: 2
-  m_LocalRotation: {x: 0.25101858, y: -0.83182144, z: 0.33249444, w: 0.3667564}
+  m_LocalRotation: {x: 0.25101858, y: -0.8318214, z: 0.33249447, w: 0.36675638}
   m_LocalPosition: {x: -2.3792958, y: 4.2360926, z: 6.1754813}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
@@ -726,7 +726,7 @@ Light:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1038847581}
-  m_Enabled: 1
+  m_Enabled: 0
   serializedVersion: 13
   m_Type: 2
   m_Color: {r: 0.6196, g: 0.996, b: 0.996, a: 1}
