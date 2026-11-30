@@ -3721,3 +3721,132 @@ probe assuming geometry always surrounds it at a fixed FOV). Verify
 against real read-back data for every light TYPE and every camera
 configuration you add support for, don't assume an untested combination
 behaves like the one that was tested.
+
+## 2026-11-30 (continued, late session): real-time GI implemented end to end — Surface Cache GI, a CLI regression, Static Batching, and the actual correct intensity recipe
+
+Following up directly on the previous entry's "next session" task: scoped
+out, built, and landed real-time GI for this project in one sitting,
+including two genuine regressions found and fixed along the way, ending
+in horror's first PASS (7/10, attempt 1) since the Directional-key pivot.
+
+### 1. Researched real options before building anything
+
+Eran explicitly rejected a first-pass "just fake it with a second light"
+answer and asked for dedicated subagent research into Unity's own GI
+documentation. 3 subagents against official docs converged: URP has NO
+screen-space GI at all (that's HDRP-only, confirmed by direct reflection
+against the loaded assemblies too — zero `ScreenSpaceGlobalIllumination`/
+`SSGI` type anywhere). Adaptive Probe Volumes (APV) has no real-time path
+for ordinary light changes, only pre-baked Lighting Scenarios blended at
+runtime — unsuitable for an agent that changes light values every
+attempt. Classic Enlighten Realtime GI is deprecated and never worked in
+URP anyway. The one real answer: **Surface Cache GI (SCGI)**, URP-only,
+genuinely no-bake, per-frame, introduced in **Unity 6000.7** (a version
+newer than this project's then-current 6000.5.7f1).
+
+### 2. Editor upgrade, with a real path-length landmine
+
+Upgrading via Unity Hub initially failed with "install location path is
+too long for Windows" — a real Windows MAX_PATH limit hitting deeply
+nested files like `.../PackageManager/Server/UnityPackageManager.exe`.
+Fixed by moving Hub's Editor install location to a short path
+(`C:\Unity`) before reinstalling. Project then upgraded 6000.5.7f1 ->
+**6000.7.0b11** via `unity projects upgrade --to 6000.7.0b11 --no-cloud`.
+
+### 3. Wired up Surface Cache GI directly via script eval
+
+Added `SurfaceCacheGIRendererFeature` to the active URP Renderer asset
+(`PC_Renderer.asset`) and a `SurfaceCacheGIVolumeOverride` on the scene's
+existing Global Volume, both via direct `SerializedObject`/`VolumeProfile`
+manipulation through the Unity CLI's `script eval`, no manual Editor
+clicking needed.
+
+### 4. A real regression: the Unity CLI itself broke every tool call
+
+The very first post-upgrade eval run silently failed every attempt —
+`create_light`/`set_light_properties`/aim/delete all stopped working,
+with the agent's own self-reported "I changed X" never actually landing
+in the scene (`verified_changed=[]` vs. `self_reported_changed=[...]`
+mismatches on every attempt). Root cause: this project's C# scripts
+identify objects via `GetEntityId().ToString()`, which produces Unity's
+internal `"Index:Version"` format (e.g. `"64995:2304"`). The Unity CLI's
+own `--target` handle resolution used to accept this format but a CLI
+auto-update (1.0.1 -> 1.1.0, triggered automatically when retrying a
+stuck command) stopped parsing it, now only accepting the CLI's own
+plain numeric `instanceId` format. Confirmed via `EntityId.GetRawData()`
+(a public method) returning exactly the same integer the CLI's own
+`gameobject create` command reports as `instanceId`. Fixed all 8 call
+sites in `unity_bridge.py` from `GetEntityId().ToString()` to
+`GetEntityId().GetRawData().ToString()`.
+
+### 5. A second real regression: Static Batching silently disables SCGI
+
+Eran independently confirmed the right working recipe by hand in the
+Editor and spotted a red Console warning: "Surface Cache GI cannot run
+because it is incompatible with Static Batching." Checked directly via
+script eval (`PlayerSettings.GetStaticBatchingForPlatform`, whose
+signature itself had changed in 6000.7 — now takes a single
+`BuildTarget` and returns a plain `bool`, not the old 3-argument
+`out bool` overload) — confirmed `true` on `StandaloneWindows64`.
+Disabled via `SetStaticBatchingForPlatform(..., false)` on both relevant
+Standalone targets. Whether this alone was blocking our earlier captures
+or SCGI was already working in non-Play Game-view rendering specifically
+is not fully isolated (changed this + the intensity recipe at the same
+time, see below), but disabling it is strictly correct either way and
+removes the ambiguity for every future render.
+
+### 6. The actual missing piece: intensity vs. bounce_intensity
+
+Even with SCGI wired correctly and `light_type` verified Directional,
+3 straight eval attempts stayed FAIL (4-5/10), judge repeatedly
+describing "soft cyan haze... isolated emissive props... not a
+convincing carved pool," despite trying increasingly high direct
+`intensity` values (4.2 -> 6.2 -> 8.5, then even a second stacked
+Directional key). Root cause found from Eran's own manually-built
+reference: his working key had **direct intensity 1.68** (Unity's
+Inspector, "Intensity" field) but **bounce_intensity 11.37** (Unity's
+Inspector calls this "Indirect Multiplier"). The agent had a
+`bounce_intensity` field available in its tools this entire session and
+never meaningfully used it for the KEY role — it kept treating direct
+intensity as the only dominance lever, exactly backwards for a
+GI-lit scene, where bounce_intensity is the real multiplier on how much
+indirect light the room receives from what the key illuminates.
+Confirmed via an isolated manual test (bypassing the full agent loop
+entirely): the identical scene, same key position, intensity=1.68 +
+bounce_intensity=11.37 produced a genuinely well-shaped room (visible
+floor/wall gradient, real cast shadow under the chair, legible form on
+every prop) — night-and-day versus every one of the session's
+high-direct-intensity attempts.
+
+### 7. Two guardrails rewritten/added for the GI era
+
+- The HORROR archetype's ambient floor was RAISED from near-zero
+  (0.0-0.05, the pre-GI "void framing" convention) to 0.08-0.15 — GI
+  needs real ambient base light to bounce off; crushing it to near-zero
+  reproduces the flashlight-in-a-void failure through a different lever.
+  A new hard guardrail enforces numeric ceilings on the whole grading
+  stack (`post_exposure >= -0.1`, `contrast <= 35`, `fog density <= 0.08`,
+  `vignette <= 0.5`) since the equivalent PROSE rule had already been
+  ignored once (a real attempt stacked all 4 levers "moderately" and
+  still crushed a correctly-GI-lit room to near-black).
+- A new guardrail checks the KEY's effective brightness
+  (`intensity * max_color_channel * max(bounce_intensity, 1.0)`) against
+  a floor, catching both a near-black color tint (found live: a key held
+  color `(0.09, 0.19, 0.23)` fixed across 3 whole attempts while intensity
+  climbed, since Unity multiplies intensity BY each color channel) and
+  now correctly NOT rejecting a deliberately-low-direct-intensity,
+  high-bounce_intensity setup once `bounce_intensity` was folded into the
+  formula.
+
+### 8. Result
+
+horror PASS 7/10 on attempt 1 (previously FAIL 4-6/10 across multiple
+full 3-attempt runs through this whole arc) — judge's own words: "there
+is now a genuine directional gradient across the space instead of pure
+black everywhere." This is the first attempt-1 pass since the
+Directional-key pivot began.
+
+**Open for next session, per Eran's explicit plan**: this validates
+real-time GI (SCGI) for the live testing/iteration loop. Baked lightmaps
+or Adaptive Probe Volumes remain a real future option for a production
+(non-iterating) final-lighting mode, deliberately deferred, not built.

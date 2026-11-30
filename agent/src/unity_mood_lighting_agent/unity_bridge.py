@@ -155,7 +155,7 @@ float BoundsVolume(UnityEngine.GameObject go) {
 }
 object Entry(UnityEngine.Transform t) {
   var p = t.position; var r = t.eulerAngles;
-  return new { instance_id = t.gameObject.GetEntityId().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null, in_view = InView(t.gameObject, p), bounds_volume = BoundsVolume(t.gameObject) };
+  return new { instance_id = t.gameObject.GetEntityId().GetRawData().ToString(), name = t.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = t.gameObject.GetComponent<UnityEngine.Light>() != null, in_view = InView(t.gameObject, p), bounds_volume = BoundsVolume(t.gameObject) };
 }
 var list = new System.Collections.Generic.List<object>();
 foreach (var t in UnityEngine.Object.FindObjectsByType<UnityEngine.Transform>()) {
@@ -261,7 +261,7 @@ var rot = UnityEngine.Quaternion.Euler(__ROT_X__f, __ROT_Y__f, __ROT_Z__f);
 var direction = rot * UnityEngine.Vector3.forward;
 var hits = UnityEngine.Physics.RaycastAll(origin, direction, __MAX_DIST__f);
 foreach (var h in hits) {
-  if (h.collider.gameObject.GetEntityId().ToString() == "__SELF_ID__") continue;
+  if (h.collider.gameObject.GetEntityId().GetRawData().ToString() == "__SELF_ID__") continue;
   return new { hit = true, hit_name = h.collider.gameObject.name, distance = h.distance };
 }
 return new { hit = false, hit_name = (string)null, distance = (float)0 };
@@ -352,7 +352,7 @@ def set_object_transform(
 
     script = (
         "foreach (var t in UnityEngine.Object.FindObjectsByType<UnityEngine.Transform>(UnityEngine.FindObjectsSortMode.None)) { "
-        "if (t.gameObject.GetEntityId().ToString() == \"" + str(target) + "\") { "
+        "if (t.gameObject.GetEntityId().GetRawData().ToString() == \"" + str(target) + "\") { "
         + " ".join(assignments) + " break; } }\n"
         "return new { ok = true };"
     )
@@ -927,7 +927,7 @@ _VALID_LIGHT_TYPES = {"Spot", "Directional", "Point", "Rectangle", "Disc", "Pyra
 _CREATE_SCRIPT = """
 var go = new UnityEngine.GameObject("__NAME__");
 go.transform.position = new UnityEngine.Vector3(__POS_X__f, __POS_Y__f, __POS_Z__f);
-return new { instance_id = go.GetEntityId().ToString() };
+return new { instance_id = go.GetEntityId().GetRawData().ToString() };
 """.strip()
 
 
@@ -1802,7 +1802,7 @@ var lights = UnityEngine.Object.FindObjectsByType<UnityEngine.Light>(UnityEngine
 var lightInfo = new System.Collections.Generic.List<object>();
 foreach (var l in lights) {
     lightInfo.Add(new {
-        instance_id = l.gameObject.GetEntityId().ToString(),
+        instance_id = l.gameObject.GetEntityId().GetRawData().ToString(),
         name = l.gameObject.name,
         mode = l.lightmapBakeType.ToString(),
         type = l.type.ToString(),
@@ -1823,7 +1823,7 @@ foreach (var l in lights) {
 var probes = UnityEngine.Object.FindObjectsByType<UnityEngine.ReflectionProbe>(UnityEngine.FindObjectsSortMode.None);
 var probeInfo = new System.Collections.Generic.List<object>();
 foreach (var p in probes) {
-    probeInfo.Add(new { instance_id = p.gameObject.GetEntityId().ToString(), name = p.gameObject.name, mode = p.mode.ToString() });
+    probeInfo.Add(new { instance_id = p.gameObject.GetEntityId().GetRawData().ToString(), name = p.gameObject.name, mode = p.mode.ToString() });
 }
 string skyboxPath = UnityEngine.RenderSettings.skybox != null ? UnityEditor.AssetDatabase.GetAssetPath(UnityEngine.RenderSettings.skybox) : null;
 bool realtimeGI = false, bakedGI = false;
@@ -2166,7 +2166,7 @@ def restore_scene_baseline(scene_path: str | None = None) -> dict:
         )
         light_restores.append(
             f'foreach (var l in UnityEngine.Object.FindObjectsByType<UnityEngine.Light>(UnityEngine.FindObjectsSortMode.None)) {{ '
-            f'if (l.gameObject.GetEntityId().ToString() == "{light["instance_id"]}" || l.gameObject.name == "{light["name"]}") {{ '
+            f'if (l.gameObject.GetEntityId().GetRawData().ToString() == "{light["instance_id"]}" || l.gameObject.name == "{light["name"]}") {{ '
             f'l.lightmapBakeType = UnityEngine.LightmapBakeType.{light["mode"]}; '
             f'l.intensity = {light["intensity"]}f; '
             f'l.color = new UnityEngine.Color({light["color_r"]}f, {light["color_g"]}f, {light["color_b"]}f); '
@@ -2185,7 +2185,7 @@ def restore_scene_baseline(scene_path: str | None = None) -> dict:
     for probe in baseline["reflection_probes"]:
         probe_restores.append(
             f'foreach (var p in UnityEngine.Object.FindObjectsByType<UnityEngine.ReflectionProbe>(UnityEngine.FindObjectsSortMode.None)) {{ '
-            f'if (p.gameObject.GetEntityId().ToString() == "{probe["instance_id"]}" || p.gameObject.name == "{probe["name"]}") {{ '
+            f'if (p.gameObject.GetEntityId().GetRawData().ToString() == "{probe["instance_id"]}" || p.gameObject.name == "{probe["name"]}") {{ '
             f'p.mode = UnityEngine.Rendering.ReflectionProbeMode.{probe["mode"]}; break; }} }}'
         )
     skybox_restore = ""

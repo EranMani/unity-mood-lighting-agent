@@ -1387,6 +1387,126 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                 )
                             continue  # skip the judge entirely, retry without burning that call
 
+            # 2026-11-30, Eran's call: real-time GI (Surface Cache GI) went live in the scene this
+            # session, and the very first post-GI horror run immediately regressed by stacking
+            # ambient near-zero + heavy post_exposure/contrast/fog/vignette all at once -- each lever
+            # individually under its own old ceiling, but together crushing a genuinely GI-lit room
+            # back to "soft cyan haze... not a convincing carved pool" (judge's own words), the exact
+            # old flashlight-in-a-void failure reproduced through a different lever. The archetype's
+            # prose already said not to over-grade and got ignored once already (same "concept right,
+            # no number to check against" gap as the KEY range and rim-intensity guardrails above),
+            # so per standing policy this is now a real hard guardrail, not just an instruction.
+            if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
+                real_ambient = get_ambient().intensity
+                real_color_adj = get_color_adjustments()
+                real_vignette = get_vignette()
+                real_fog = get_fog()
+                AMBIENT_FLOOR = 0.08 * 0.95  # small float-round-trip tolerance, same pattern as other ceilings
+                POST_EXPOSURE_FLOOR = -0.1 * 1.05
+                CONTRAST_CEILING = 35 * 1.05
+                FOG_DENSITY_CEILING = 0.08 * 1.05
+                VIGNETTE_CEILING = 0.5 * 1.05
+                grading_violations = []
+                if real_ambient < AMBIENT_FLOOR:
+                    grading_violations.append(f"ambient={real_ambient:.3f} (need >= 0.08 — GI needs real base light to bounce)")
+                if real_color_adj.post_exposure < POST_EXPOSURE_FLOOR:
+                    grading_violations.append(f"post_exposure={real_color_adj.post_exposure:.3f} (need >= -0.1)")
+                if real_color_adj.contrast > CONTRAST_CEILING:
+                    grading_violations.append(f"contrast={real_color_adj.contrast:.1f} (need <= 35)")
+                if real_fog.density > FOG_DENSITY_CEILING:
+                    grading_violations.append(f"fog density={real_fog.density:.3f} (need <= 0.08)")
+                if real_vignette.intensity > VIGNETTE_CEILING:
+                    grading_violations.append(f"vignette={real_vignette.intensity:.3f} (need <= 0.5)")
+                if grading_violations:
+                    print(
+                        f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR grading stack exceeds "
+                        f"post-GI ceilings ({grading_violations}) — skipping judge call"
+                    )
+                    feedback = (
+                        f"Your current grading/ambient values exceed HORROR's post-GI ceilings: "
+                        f"{grading_violations}. This scene now runs real-time GI (Surface Cache GI) — "
+                        "it needs real ambient base light to bounce off, and heavy post_exposure/"
+                        "contrast/fog/vignette crush the WHOLE frame including the key's own lit area "
+                        "and the GI bounce it produces, not just the room's true dark edges. Pull back "
+                        "whichever lever(s) are listed above to within their ceiling, and let the key "
+                        "light + GI's own bounce carry more of the mood instead."
+                    )
+                    attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                    if attempt == MAX_ATTEMPTS:
+                        _log_guardrail_rejection(
+                            task, attempt, "horror_grading_exceeds_post_gi_ceiling",
+                            {"violations": grading_violations},
+                            case_name, run_started_at,
+                        )
+                        shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                        shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                        print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                        return (
+                            f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                            f"HORROR grading stack exceeded post-GI ceilings ({grading_violations})."
+                        )
+                    continue  # skip the judge entirely, retry without burning that call
+
+            # 2026-11-30, Eran's call: found live immediately after the grading-ceiling guardrail
+            # above started working correctly -- intensity climbed 4.2 -> 6.2 -> 8.5 across 3 whole
+            # attempts while the KEY's own color stayed (0.09, 0.19, 0.23), a near-black navy, the
+            # entire time. Unity multiplies intensity BY each color channel, so a dark color is a
+            # second, hidden intensity knob the agent wasn't accounting for -- pushing intensity
+            # alone while the color itself stays near-black still caps out dim. Same "concept right,
+            # no number to check against" gap as every other guardrail on this archetype, so this is
+            # a real check, not just the prose addition above.
+            #
+            # 2026-11-30 UPDATE: real-time GI changed the correct recipe (see agent.py's INTENSITY VS
+            # BOUNCE_INTENSITY section) -- direct intensity is now meant to stay LOW (~1-2.5) while
+            # bounce_intensity ("Indirect Multiplier") carries the real dominance via GI bounce.
+            # Without factoring bounce_intensity in here, this guardrail would wrongly reject exactly
+            # the correct new recipe (e.g. intensity=1.68 x color_max=1.0 = 1.68, barely over the old
+            # floor, but a bounce_intensity=11.37 setup is obviously not "too dim"). Folded in below.
+            if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
+                key_assignments_for_color_check = [a for a in decision.light_role_assignments if a.role == LightRole.KEY]
+                KEY_EFFECTIVE_BRIGHTNESS_FLOOR = 1.5 * 0.95
+                dim_keys = []
+                for a in key_assignments_for_color_check:
+                    lp = get_light_properties(a.instance_id)
+                    if lp.intensity is None:
+                        continue
+                    max_channel = max(lp.color_r or 0.0, lp.color_g or 0.0, lp.color_b or 0.0)
+                    bounce = lp.bounce_intensity if lp.bounce_intensity is not None else 1.0
+                    effective = lp.intensity * max_channel * max(bounce, 1.0)
+                    if effective < KEY_EFFECTIVE_BRIGHTNESS_FLOOR:
+                        dim_keys.append((a.instance_id, round(lp.intensity, 2), round(max_channel, 3), round(bounce, 2), round(effective, 3)))
+                if dim_keys:
+                    print(
+                        f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR key's intensity x color x bounce "
+                        f"is too dim to read as dominant ({dim_keys}, need >= {KEY_EFFECTIVE_BRIGHTNESS_FLOOR:.2f}) "
+                        "— skipping judge call"
+                    )
+                    feedback = (
+                        f"Your KEY light(s) {[d[0] for d in dim_keys]} have intensity={[d[1] for d in dim_keys]}, "
+                        f"color brightest channel={[d[2] for d in dim_keys]}, bounce_intensity={[d[3] for d in dim_keys]} "
+                        f"— combined effective brightness = {[d[4] for d in dim_keys]} is too dim to read as a "
+                        "dominant source. With real-time GI live, raise bounce_intensity (Unity calls this field "
+                        "'Indirect Multiplier') to around 8-15x rather than just raising direct intensity — that's "
+                        "the lever that actually carries dominance now. Alternatively raise the color's brightest "
+                        "channel (e.g. a saturated cyan like (0.2, 0.8, 0.9), not a near-black navy like "
+                        "(0.09, 0.19, 0.23)), or raise direct intensity further to compensate."
+                    )
+                    attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                    if attempt == MAX_ATTEMPTS:
+                        _log_guardrail_rejection(
+                            task, attempt, "horror_key_color_value_too_dim",
+                            {"dim_keys": dim_keys, "floor": KEY_EFFECTIVE_BRIGHTNESS_FLOOR},
+                            case_name, run_started_at,
+                        )
+                        shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                        shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                        print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                        return (
+                            f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                            f"HORROR key's intensity x color too dim ({dim_keys})."
+                        )
+                    continue  # skip the judge entirely, retry without burning that call
+
             # Hand the judge the same real scene state the agent's own
             # attempt_history gets (2026-11-27, Eran's call) — role
             # assignments + real per-light values + global grading, so
