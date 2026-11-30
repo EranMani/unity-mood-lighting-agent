@@ -549,6 +549,66 @@ def _frame_percentiles(image_path: str, percentiles: tuple[int, ...]) -> list[in
     return [_percentile(p) for p in percentiles]
 
 
+class ScenePalette(BaseModel):
+    """Dominant colors actually present in the scene's own baseline
+    render (2026-11-30, Eran's call): extracted from real screenshot
+    pixels, not guessed — so the lighting agent can pick a key/fill/rim
+    color that belongs to THIS scene's existing content (e.g. an arcade
+    room's cyan screens) instead of an arbitrary warm/cold heuristic,
+    which has been flip-flopping run to run on the same scene/mood
+    (confirmed live: color_story_execution swung 4/7/3/8 across 4 runs
+    of the identical case). Near-black/near-white/low-saturation pixels
+    are excluded before bucketing, so the palette reflects actual
+    colored CONTENT (props, screens, fabric), not the room's shadow/
+    highlight range. A mood that deliberately wants to clash with the
+    scene's palette for contrast is a real, valid future case — not
+    implemented yet, matching the palette is the only mode for now."""
+
+    dominant: tuple[float, float, float] = Field(description="The single most common real color in the scene (0-1 RGB). (0.5, 0.5, 0.5) if the scene has no real colored content (effectively monochrome/greyscale).")
+    secondary: tuple[float, float, float] | None = Field(default=None, description="The second most common distinct color cluster, or None if the scene is effectively monochrome.")
+    accent: tuple[float, float, float] | None = Field(default=None, description="A third, less common but still real color cluster, or None if fewer than 3 distinct clusters were found.")
+
+
+def extract_scene_palette(image_path: str, n_clusters: int = 3) -> ScenePalette:
+    """No k-means/ML dependency needed for 3 buckets — downsamples the
+    image, converts to HSV, drops near-grey/near-black/near-white pixels
+    (shadow/highlight range, not real color identity), buckets the rest
+    into 12 hue bins (30 deg each), and returns the n_clusters most
+    populous bins as averaged RGB, ranked by pixel count."""
+    from PIL import Image
+    import colorsys
+    from collections import Counter
+
+    img = Image.open(image_path).convert("RGB").resize((160, 90))
+    buckets: Counter[int] = Counter()
+    bucket_rgb_sum: dict[int, list[int]] = {}
+    for r, g, b in img.getdata():  # type: ignore[misc]  -- RGB image always yields (r,g,b) tuples at runtime
+        h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        if s < 0.15 or v < 0.08 or v > 0.95:
+            continue  # near-grey/near-black/near-white -- not real "color content"
+        bucket = round(h * 11) % 12
+        buckets[bucket] += 1
+        acc = bucket_rgb_sum.setdefault(bucket, [0, 0, 0])
+        acc[0] += r
+        acc[1] += g
+        acc[2] += b
+
+    ranked = buckets.most_common(n_clusters)
+    colors: list[tuple[float, float, float]] = [
+        (
+            round(bucket_rgb_sum[bucket][0] / count / 255, 3),
+            round(bucket_rgb_sum[bucket][1] / count / 255, 3),
+            round(bucket_rgb_sum[bucket][2] / count / 255, 3),
+        )
+        for bucket, count in ranked
+    ]
+
+    dominant = colors[0] if colors else (0.5, 0.5, 0.5)
+    secondary = colors[1] if len(colors) > 1 else None
+    accent = colors[2] if len(colors) > 2 else None
+    return ScenePalette(dominant=dominant, secondary=secondary, accent=accent)
+
+
 class FrameBrightness(BaseModel):
     """A scene's render brightness, measured in real pixel terms — used
     as the lighting agent's calibration anchor for 'how bright is
@@ -710,6 +770,7 @@ class LightProperties(BaseModel):
     shadow_type: str | None = Field(default=None, description="'none', 'hard', or 'soft' — whether this light casts a shadow at all. Lights created fresh default to 'none' (no shadow), which makes real directional shadow shape impossible regardless of intensity/range.")
     shadow_strength: float | None = Field(default=None, description="0-1 — how dark the shadow actually renders (0=invisible, 1=full black), independent of shadow_type.")
     use_color_temperature: bool | None = Field(default=None, description="Whether color_temperature actually affects this light's rendered color at all — if False, color_temperature is a silent no-op and only the color (RGB) field is visible. set_light_properties always forces this True whenever color_temperature is given.")
+    light_type: str | None = Field(default=None, description="'Spot', 'Point', 'Directional', etc. — the REAL light type, read back from Unity. 2026-11-30, Eran's call: added after catching a real self-report mismatch live — an attempt named a light 'Horror_Key_Directional' and described it as directional in its own reasoning, but it was actually created as a Spot (create_light defaults to Point unless light_type is explicitly passed, and the model never actually passed light_type='Directional'). Always trust THIS field, never the light's name or the model's own reasoning text.")
 
 
 def get_light_properties(target: str) -> LightProperties:
@@ -765,6 +826,7 @@ def get_light_properties(target: str) -> LightProperties:
         shadow_type=shadow_type,
         shadow_strength=shadows.get("m_Strength"),
         use_color_temperature=raw.get("m_UseColorTemperature"),
+        light_type=raw.get("m_Type"),
     )
 
 
@@ -1368,21 +1430,41 @@ def get_scene_bounds() -> SceneBounds:
 _GET_CAMERA_VIEW_BOUNDS_SCRIPT = """
 var cam = UnityEngine.Camera.main;
 if (cam == null) { return new { sample_count = 0, diagonal = 0f, min_x = 0f, min_y = 0f, min_z = 0f, max_x = 0f, max_y = 0f, max_z = 0f }; }
-var viewportPoints = new UnityEngine.Vector2[] {
-  new UnityEngine.Vector2(0.5f, 0.5f),
-  new UnityEngine.Vector2(0f, 0f), new UnityEngine.Vector2(1f, 0f),
-  new UnityEngine.Vector2(0f, 1f), new UnityEngine.Vector2(1f, 1f),
-  new UnityEngine.Vector2(0.5f, 0f), new UnityEngine.Vector2(0.5f, 1f),
-  new UnityEngine.Vector2(0f, 0.5f), new UnityEngine.Vector2(1f, 0.5f),
+// 2026-11-30, Eran's call: a production camera's FOV/zoom/position changes
+// constantly (a producer adjusts it all the time), and the room-size
+// estimate this function produces must be robust to that, not derived
+// FROM it. Previously this cast rays via cam.ViewportPointToRay, which
+// bakes in the camera's LIVE fieldOfView/aspect -- zooming in tightened
+// the probe cone and crushed the resulting "room" bounding box down with
+// it (confirmed live: diagonal 22.8 -> 4.6 off a camera move alone, with
+// zero scene change), making every guardrail that scales off this
+// diagonal punishingly tight for no lighting-craft reason. Fixed: still
+// anchor rays at the camera's REAL position/rotation (keeps the original
+// 2026-11-27 multi-room fix -- a sprawling scene's bounds shouldn't be
+// the whole building), but cast them at a FIXED reference half-angle,
+// completely independent of the camera's own live FOV/zoom/lens.
+float fixedHalfAngleDeg = 50f;  // ~100 deg reference cone, wider than most production FOVs
+var origin = cam.transform.position;
+var fwd = cam.transform.forward;
+var right = cam.transform.right;
+var up = cam.transform.up;
+var offsets = new float[,] {
+  {0f, 0f},
+  {-1f, -1f}, {1f, -1f}, {-1f, 1f}, {1f, 1f},
+  {0f, -1f}, {0f, 1f}, {-1f, 0f}, {1f, 0f},
 };
 var min = new UnityEngine.Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
 var max = new UnityEngine.Vector3(float.MinValue, float.MinValue, float.MinValue);
 int hits = 0;
 float maxDist = cam.farClipPlane > 0f ? cam.farClipPlane : 500f;
-foreach (var vp in viewportPoints) {
-  var ray = cam.ViewportPointToRay(new UnityEngine.Vector3(vp.x, vp.y, 0f));
+for (int i = 0; i < offsets.GetLength(0); i++) {
+  float h = offsets[i, 0];
+  float v = offsets[i, 1];
+  var yaw = UnityEngine.Quaternion.AngleAxis(h * fixedHalfAngleDeg, up);
+  var pitch = UnityEngine.Quaternion.AngleAxis(-v * fixedHalfAngleDeg, right);
+  var dir = pitch * yaw * fwd;
   UnityEngine.RaycastHit hit;
-  if (UnityEngine.Physics.Raycast(ray, out hit, maxDist)) {
+  if (UnityEngine.Physics.Raycast(origin, dir, out hit, maxDist)) {
     min = UnityEngine.Vector3.Min(min, hit.point);
     max = UnityEngine.Vector3.Max(max, hit.point);
     hits++;
@@ -1436,6 +1518,74 @@ def get_camera_view_bounds(min_samples: int = 3) -> CameraViewBounds | None:
     if raw["sample_count"] < min_samples:
         return None
     return CameraViewBounds(**raw)
+
+
+class CameraInfo(BaseModel):
+    """The main camera's real projection data (2026-11-30, Eran's call):
+    in production a producer adjusts the camera's position/rotation/FOV/
+    lens constantly, and the lighting agent needs to reason about scale
+    and distance from THIS, not assume it can see (or needs to see) the
+    whole room. Critically: a light does NOT need to sit inside this
+    camera's frustum to be correct — it only needs its ILLUMINATION
+    EFFECT to be visible on surfaces the camera sees (an off-screen lamp
+    throwing light onto an on-screen wall is completely normal). The
+    position-bounds guardrail (check_position_within_bounds) already
+    checks a light sits inside the scene's real geometry, not inside the
+    frustum — that's the only placement constraint that should exist.
+    focus_distance is a single raycast straight down the camera's
+    forward vector — a practical "how far away is whatever's centered in
+    frame" number, independent of FOV/zoom, useful for scaling range/
+    intensity decisions to the actual shot distance. None if that
+    center ray hit nothing (open sky, empty space)."""
+
+    pos_x: float
+    pos_y: float
+    pos_z: float
+    rot_x: float
+    rot_y: float
+    rot_z: float
+    field_of_view: float
+    aspect: float
+    near_clip: float
+    far_clip: float
+    orthographic: bool
+    orthographic_size: float
+    focus_distance: float | None = Field(description="Distance to whatever the camera's center is pointed at, or None if that ray hit nothing.")
+
+
+_GET_CAMERA_INFO_SCRIPT = """
+var cam = UnityEngine.Camera.main;
+if (cam == null) {
+  return new { found = false, pos_x = 0f, pos_y = 0f, pos_z = 0f, rot_x = 0f, rot_y = 0f, rot_z = 0f,
+    field_of_view = 0f, aspect = 0f, near_clip = 0f, far_clip = 0f, orthographic = false,
+    orthographic_size = 0f, focus_distance = -1f };
+}
+var t = cam.transform;
+var euler = t.eulerAngles;
+float maxDist = cam.farClipPlane > 0f ? cam.farClipPlane : 500f;
+float focusDist = -1f;
+UnityEngine.RaycastHit hit;
+if (UnityEngine.Physics.Raycast(t.position, t.forward, out hit, maxDist)) { focusDist = hit.distance; }
+return new {
+  found = true,
+  pos_x = t.position.x, pos_y = t.position.y, pos_z = t.position.z,
+  rot_x = euler.x, rot_y = euler.y, rot_z = euler.z,
+  field_of_view = cam.fieldOfView, aspect = cam.aspect,
+  near_clip = cam.nearClipPlane, far_clip = cam.farClipPlane,
+  orthographic = cam.orthographic, orthographic_size = cam.orthographicSize,
+  focus_distance = focusDist
+};
+""".strip()
+
+
+def get_camera_info() -> CameraInfo | None:
+    """Returns None if there's no main camera in the scene at all."""
+    result = _run_unity_script(_GET_CAMERA_INFO_SCRIPT)
+    raw = json.loads(result.stdout)
+    if not raw.pop("found"):
+        return None
+    focus_distance = raw.pop("focus_distance")
+    return CameraInfo(**raw, focus_distance=None if focus_distance < 0 else focus_distance)
 
 
 class PositionBoundsCheck(BaseModel):
@@ -1803,7 +1953,9 @@ def capture_scene_baseline(scene_path: str | None = None) -> dict:
     data["vignette"] = vignette.model_dump()
     data["fog"] = fog.model_dump()
     data["ambient"] = get_ambient().model_dump()
-    data["baseline_brightness"] = measure_frame_brightness(capture_game_view().path).model_dump()
+    _baseline_shot_path = capture_game_view().path
+    data["baseline_brightness"] = measure_frame_brightness(_baseline_shot_path).model_dump()
+    data["scene_palette"] = extract_scene_palette(_baseline_shot_path).model_dump()
 
     os.makedirs(_BASELINE_DIR, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -1932,6 +2084,23 @@ def get_baseline_brightness(scene_path: str | None = None) -> FrameBrightness | 
     if "baseline_brightness" not in data:
         return None
     return FrameBrightness(**data["baseline_brightness"])
+
+
+def get_scene_palette(scene_path: str | None = None) -> ScenePalette | None:
+    """Read the scene's captured baseline color palette — real dominant/
+    secondary/accent colors extracted from scene pixels at baseline-
+    capture time (see capture_scene_baseline). Returns None if no
+    baseline exists yet, or it predates this field (old cached data)."""
+    if scene_path is None:
+        scene_path = get_active_scene().path
+    path = _baseline_path_for_scene(scene_path)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if "scene_palette" not in data:
+        return None
+    return ScenePalette(**data["scene_palette"])
 
 
 def restore_scene_baseline(scene_path: str | None = None) -> dict:

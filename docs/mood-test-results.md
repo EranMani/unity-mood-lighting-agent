@@ -3539,3 +3539,185 @@ investigation (more repeated runs on the same case to separate noise
 from signal, and/or revisiting whether the range ceiling needs to flex
 per-scene-diagonal rather than a flat 25%) before chasing any other
 lever.
+
+## 2026-11-30 (same day, later still): camera-change stress test — scene color palette, camera projection data, directional-key rework, and a GI gap found
+
+Eran changed the Unity camera position/FOV by hand mid-session and asked
+"let's see how the agent handles this" — this single change cascaded
+into the single biggest set of structural findings this project has had
+in one sitting. In order:
+
+### 1. The camera move broke the range-ceiling guardrail
+
+Zooming the camera in shrank `get_camera_view_bounds()`'s probe-ray
+diagonal from 22.8 (old framing) to 4.6 — because the probe cast its 9
+rays through the camera's own LIVE field-of-view/aspect
+(`cam.ViewportPointToRay`), a tighter real lens literally narrowed the
+sampling cone. The resulting ceiling (25% of 4.6 ≈ 1.2 world units) was
+absurd — no key light could look "dominant" capped at that size, no
+matter its intensity. **Fixed**: recast the 9 probe rays at a FIXED
+reference half-angle (50°, ~100° cone) from the camera's real position,
+completely decoupled from its live zoom/FOV, while still anchoring on
+camera position (preserves the original multi-room fix this function
+was built for). Eran's framing of this, generalized: *"in production a
+producer will adjust the camera position/FOV all the time — we can't
+rely on seeing the whole scene to get results right."* Any geometric
+guardrail that silently depends on live camera framing is fragile by
+construction; this is a real lesson for future guardrails too.
+
+### 2. Camera projection data exposed as real input, not assumed
+
+Built `get_camera_info()` (position, rotation, FOV, aspect, near/far
+clip, orthographic flag, and a raycast-derived `focus_distance`) and a
+`MAIN CAMERA` block in the prompt, with an explicit principle stated to
+the model: **a light does not need to sit inside the camera's frustum
+to be correct, only its illumination EFFECT does** (an off-screen lamp
+lighting an on-screen wall is normal). The existing position-bounds
+guardrail already checked scene geometry, not the frustum — confirmed
+correct, no change needed there.
+
+Per Eran's explicit ask ("I want to see the reasoning... as a structured
+output object"), added a **`CameraAwareness` structured field** to
+`LightingDecision` (not just a plain-text instruction) — `
+focus_distance_considered`, `lights_placed_outside_frustum`, `reasoning`
+— the same pattern this project already uses for
+`judge_feedback_acknowledgments`/`lever_accounting`: make the model's
+intent CHECKABLE against ground truth, not trust prose. Printed every
+attempt in the debug log.
+
+### 3. A real root cause for "looks like a flashlight, not scene lighting"
+
+With a direct debug call against the live scene (`camera_info.focus_distance=3.82`,
+and a passing attempt's key `range=3.0`, almost exactly equal), found
+the actual bug: the key's falloff sphere was stopping almost exactly AT
+the subject it was aimed at, with zero spill onto surrounding geometry.
+Bumped `HORROR_RANGE_DIAGONAL_FRACTION_CEILING` 0.25 → 0.45 and added
+explicit range-vs-focus_distance guidance (clear it by 1.5-2x, not
+1.0-1.1x).
+
+### 4. Eran's own manual light edit as the real reference
+
+Eran manually rebuilt the horror key in the Editor: spot_angle widened
+to ~134° (vs. every real attempt all session using 22-36°, a narrow
+beam) and `bounce_intensity` pushed to 13.22 (vs. a near-default value).
+Result: "much more convincing," a big soft cyan glow spilling across
+real floor/furniture instead of a tiny isolated dot. **The actual
+mechanical lesson: wide cone angle + boosted bounce is the coverage
+lever, not range** — rewrote the archetype around "one dominant
+wide-falloff source, periphery fades naturally, mystery via partial
+visibility," away from "near-total blackness + disconnected tiny
+pools."
+
+### 5. Deterministic scene color palette (replacing a flip-flopping warm/cold heuristic)
+
+`color_story_execution` had swung 4 → 7 → 3 → 8 across identical-case
+runs — the "warm key for domestic dread, cold key if the mood sounds
+sci-fi" heuristic was reading the model's own self-generated genre text,
+not the scene's actual content, and was unreliable. Built
+`extract_scene_palette()`: downsample the scene's baseline screenshot,
+convert to HSV, drop near-grey/near-black/near-white pixels (shadow/
+highlight range, not real color identity), bucket by hue into 12 bins,
+return the top 3 as real dominant/secondary/accent RGB. Wired into
+`capture_scene_baseline()` (computed once per scene, cached) and
+exposed as a `SCENE COLOR PALETTE` prompt block. Archetype rule:
+match the scene's own extracted palette, don't guess temperature.
+Eran's explicit note: a mood that wants to deliberately CLASH with the
+palette for contrast is a real future idea, not built yet.
+
+### 6. A second research round: game-dev lighting, not film
+
+Eran manually changed the key's light TYPE from Spot to Directional and
+called the result dramatically more convincing, then made the
+structural point himself: all 5 prior research sources (Shining,
+Conjuring, Hereditary, P.T., RE2) were film cinematographers composing
+ONE FIXED CAMERA SHOT. A game level is viewed from arbitrary, changing
+angles — "we are not doing filmmaking here," and he explicitly flagged
+the project's future direction (multiple cameras placed around a scene,
+lighting generated to work for all of them). Dispatched 5 fresh
+subagents on GAME-DEV sources specifically: Alien: Isolation, Subnautica/
+SOMA, official Unity/Unreal + a GDC 2018 level-lighting talk, Darkwood/
+Amnesia: Rebirth, and multi-camera lighting-workflow talks.
+
+**Unanimous convergent finding**: every single source independently
+describes the SAME architecture — a directional/ambient/GI-driven BASE
+layer that is camera-angle-INDEPENDENT, with point/spot lights reserved
+for LOCAL, camera-angle-dependent accents (wayfinding, danger cues,
+practicals), never the primary illumination. Alien: Isolation's own
+lead artist: *"we regulated the darkness, punctuating it with spots or
+pools of light"* — darkness/ambient is the base, spots are the
+punctuation, the opposite of what a film "void framing" spot-pool does.
+A GDC 2018 talk states the core problem explicitly: three-point lighting
+"assumes you have complete control over the camera... but what if the
+player controls the camera?"
+
+Rewrote `agent.py`'s LIGHT_TYPE guidance and the HORROR archetype: KEY
+role defaults to **Directional** (the base/dim-darkness layer, works
+identically from any angle, no range/reach to miscalculate), with
+Spot/Point repositioned as FILL/RIM practical accents (the wide-angle +
+bounce technique from #4 still applies, just to the accent role now,
+not the key).
+
+### 7. Two more real bugs this surfaced
+
+- **Self-report vs. reality mismatch**: an attempt named its light
+  `Horror_Key_Directional` and described it as directional in its own
+  reasoning — but `create_light` defaults `light_type="Point"` unless
+  explicitly passed, and the model never actually passed
+  `light_type="Directional"`. The light was a real Spot the whole time.
+  There was no way to catch this: `LightProperties` read `m_Type`
+  internally but never exposed it. Added a `light_type` field (read
+  back from Unity, the ONLY thing to trust, never the light's name or
+  the model's own reasoning text) and a new HARD guardrail: HORROR's
+  KEY must verify as real `Directional` or the attempt is rejected
+  before the judge call, same "verify, don't trust self-report"
+  pattern as every other guardrail in this project.
+- **Directional's `range` field is NOT `None`**: every guardrail in this
+  project (the HORROR ceiling, the other archetypes' floor, both
+  directions of the aim-vs-reach check in `tools.py`) assumed
+  `range is None` meant "this is a Directional light, skip the check."
+  Confirmed live: Unity still populates `m_Range` on a Directional light
+  even though it's physically inert there (no falloff radius exists at
+  all). A real Directional key got its meaningless range field "fixed"
+  from 10.0 to 5.2 by an obedient agent — placebo, visually identical,
+  but reinforcing a wrong mental model. Fixed all four call sites to
+  check `light_type != "Directional"` explicitly, not just
+  `range is not None`.
+
+### 8. The actual result, and the real open problem found
+
+After all of the above, 3 consecutive real-Directional-key attempts
+scored 4-5 on `shadow_structure`/`key_light_dominance` — a regression to
+**FAIL (5/10)** versus the wide-spot-angle version's 6-8/10. Pulled the
+real screenshot and looked directly: the room is genuinely FLAT, no
+visible brightness gradient or shadow carving across any surface, only
+the arcade's own self-emissive screen/keyboard stand out. This is not a
+craft/prompt problem, it's a rendering-capability gap: a Directional
+light has no falloff at all, it only varies by surface-angle-to-light,
+so the "carved room" look the game-dev research describes (Alien:
+Isolation, Subnautica, SOMA) REQUIRES a real bounce/GI system to create
+spatial variation on top of the flat directional base — which is
+exactly why Alien: Isolation's team built a custom real-time radiosity
+engine specifically for this. This project's test scene currently shows
+`0 probe(s) set to Realtime`, no baked lightmaps, no Adaptive Probe
+Volumes — there is no GI substrate for a Directional key to "carve"
+anything with yet.
+
+**Eran's call on this, explicit**: keep the hard Directional-key rule
+(a Directional light genuinely IS the right architectural choice for a
+camera-angle-independent main source), but extend the lighting agent's
+own scope to also configure/enable real GI — not revert to Spot/Point
+as the key. Next session's task: scope out what enabling real GI
+actually requires in this project (baked lightmaps vs. Adaptive Probe
+Volumes vs. some other real-time GI path), and what surface area that
+touches (scene setup, bake triggers/timing inside the attempt loop,
+guardrails, agent instructions) before writing any code.
+
+**Key engineering lesson this entire session reinforces, worth carrying
+forward explicitly**: multiple real bugs this session were the EXACT
+SAME root shape — a guardrail or field assumed something was `None`/
+absent for a case it had never actually been tested against (Directional
+light's range, a light's type matching its name/reasoning, a camera-view
+probe assuming geometry always surrounds it at a fixed FOV). Verify
+against real read-back data for every light TYPE and every camera
+configuration you add support for, don't assume an untested combination
+behaves like the one that was tested.

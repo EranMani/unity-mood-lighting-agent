@@ -159,11 +159,14 @@ def _apply_transform_with_guardrail(
     # range actually cover that distance). A spot aimed perfectly at the table from the ceiling,
     # 11+ units away, with range=3.2, passes the aim check above and produces zero real
     # illumination at the target — "aimed correctly" and "actually lights it" are different claims.
-    # Directional lights have no range concept (parallel rays, distance-independent) and are
-    # exempt entirely, per get_light_properties' own documented range contract (Point/Spot only).
+    # 2026-11-30, Eran's call (found live): get_light_properties' own documented range
+    # contract ("Point/Spot only") turned out to be WRONG — Unity's Light component still
+    # populates m_Range even on a Directional light (confirmed: a real Directional key read
+    # back range=10.0), even though range is physically inert for Directional. Must check
+    # light_type explicitly, "range is not None" alone no longer proves it's a falloff light.
     if current.is_light:
         light_props = get_light_properties(target)
-        if light_props.range is not None and light_props.range < check.distance:
+        if light_props.light_type != "Directional" and light_props.range is not None and light_props.range < check.distance:
             return (
                 f"Rejected: {target} aims correctly at '{check.hit_name}', but its range="
                 f"{light_props.range} doesn't reach it — the real distance is {check.distance:.1f}. "
@@ -316,17 +319,22 @@ def set_light_properties(
     # something real — a freshly-created light pointing at nothing is a different, already-covered
     # failure mode (create_light's own "points at nothing" warning).
     if range is not None:
-        current_aim_check = check_rotation_aims_at_geometry(
-            (current.pos_x, current.pos_y, current.pos_z), (current.rot_x, current.rot_y, current.rot_z), self_id=target,
-        )
-        if current_aim_check.hit and range < current_aim_check.distance:
-            return (
-                f"Rejected: range={range} would leave this light's current aim (pointing at "
-                f"'{current_aim_check.hit_name}', {current_aim_check.distance:.1f} units away) "
-                f"unreachable — a shorter range than the distance to what it's aimed at produces zero "
-                f"real illumination there. Set range to at least {current_aim_check.distance:.1f}, or "
-                "re-aim it closer (aim_light_at) first, before shrinking range this much."
+        # 2026-11-30, Eran's call (found live): Unity still populates range on a Directional
+        # light even though it's physically inert there (no falloff radius exists) — skip this
+        # check entirely for Directional, same fix as the aim-time guardrail above.
+        current_light_type = get_light_properties(target).light_type
+        if current_light_type != "Directional":
+            current_aim_check = check_rotation_aims_at_geometry(
+                (current.pos_x, current.pos_y, current.pos_z), (current.rot_x, current.rot_y, current.rot_z), self_id=target,
             )
+            if current_aim_check.hit and range < current_aim_check.distance:
+                return (
+                    f"Rejected: range={range} would leave this light's current aim (pointing at "
+                    f"'{current_aim_check.hit_name}', {current_aim_check.distance:.1f} units away) "
+                    f"unreachable — a shorter range than the distance to what it's aimed at produces zero "
+                    f"real illumination there. Set range to at least {current_aim_check.distance:.1f}, or "
+                    "re-aim it closer (aim_light_at) first, before shrinking range this much."
+                )
 
     _set_light_properties(
         target=target,

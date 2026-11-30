@@ -143,7 +143,19 @@ RANGE_DIAGONAL_FRACTION_FLOOR = 0.25
 # forcing the model toward a broad key it never actually wanted — this ceiling replaces that floor
 # for horror specifically. Set a bit above the research's own upper bound (15%) for guardrail slack,
 # not as a style target.
-HORROR_RANGE_DIAGONAL_FRACTION_CEILING = 0.25
+#
+# 2026-11-30, Eran's call (found live, his own read of the result: "awful... looks like a
+# flashlight rather than scene lighting"): 0.25 was too tight specifically BECAUSE the ceiling is a
+# pure room-diagonal fraction with zero awareness of camera distance. Confirmed via a direct debug
+# call against the live scene: camera focus_distance=3.82, and the resulting key range landed at
+# 3.0 — almost exactly equal to focus_distance, meaning the light's falloff sphere barely reached
+# PAST the subject it was aimed at, zero spill onto surrounding geometry (chair/wall/floor), which
+# is exactly what reads as "a flashlight on one object" instead of "a light shaping a space."
+# Bumped 0.25 -> 0.45 to give the key real room to spill onto nearby geometry while still being a
+# genuine ceiling (not room-shaping across the whole scene). See also the new focus_distance-aware
+# guidance in agent.py's HORROR entry — the range number itself should be reasoned about relative
+# to how close the camera actually is, not just the room's total size.
+HORROR_RANGE_DIAGONAL_FRACTION_CEILING = 0.45
 # 2026-11-29, Eran's call: bumped 0.20 -> 0.25 after a passing attempt landed its key range
 # EXACTLY at the old 0.20 ceiling (zero headroom left) and the judge's own "slightly widen, don't
 # turn into full-room fill" feedback had nowhere to go. Still a deliberately small fraction, still
@@ -687,6 +699,12 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             )
             for assignment in decision.light_role_assignments:
                 print(f"  [role] {assignment.instance_id}: {assignment.role.value} — {assignment.reasoning}")
+            ca = decision.camera_awareness
+            print(
+                f"  [camera_awareness] focus_distance_considered={ca.focus_distance_considered} "
+                f"lights_placed_outside_frustum={ca.lights_placed_outside_frustum} "
+                f"reasoning={ca.reasoning[:160]!r}"
+            )
 
             # 2026-11-29, Eran's call: scene originals are disabled
             # wholesale once per case now (disable_baseline_lights(),
@@ -726,7 +744,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 if o.is_light and o.instance_id in agent_light_ids_this_scene:
                     lp = get_light_properties(o.instance_id)
                     print(
-                        f"  [light] {o.name}: intensity={lp.intensity} range={lp.range} "
+                        f"  [light] {o.name}: light_type={lp.light_type} intensity={lp.intensity} range={lp.range} "
                         f"shadow_type={lp.shadow_type} shadow_strength={lp.shadow_strength} "
                         f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f})"
                     )
@@ -1149,6 +1167,51 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     bounds_label = "room (camera view)" if view_bounds is not None else "scene (whole-scene fallback)"
 
                     if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
+                        # 2026-11-30, Eran's call (found live, a real self-report mismatch): an
+                        # attempt named its light "Horror_Key_Directional" and described it as
+                        # directional in its own reasoning, but get_light_properties' real
+                        # light_type field (added specifically because of this bug — it never
+                        # existed before) showed it was actually created as a Spot (create_light
+                        # defaults to "Point" unless light_type is explicitly passed, and the
+                        # model never actually passed light_type="Directional"). Hard-reject
+                        # before wasting a judge call, same "verify, don't trust the name/
+                        # reasoning" principle as every other guardrail in this file.
+                        wrong_type = [
+                            (a.instance_id, real_type)
+                            for a in key_assignments
+                            if (real_type := get_light_properties(a.instance_id).light_type) != "Directional"
+                        ]
+                        if wrong_type:
+                            print(
+                                f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR KEY light_type "
+                                f"must be Directional, not what it actually is ({wrong_type}) — "
+                                "skipping judge call"
+                            )
+                            feedback = (
+                                f"Your claimed KEY light(s) {[u[0] for u in wrong_type]} are actually "
+                                f"light_type={[u[1] for u in wrong_type]} in Unity (verified via "
+                                "get_light_properties, not your own description) — horror's KEY must be "
+                                "a real Directional light now (see the LIGHT_TYPE guidance above), not a "
+                                "Spot/Point you merely named or described as directional. Pass "
+                                "light_type='Directional' explicitly to create_light — it defaults to "
+                                "'Point' if you don't, regardless of what you name the light or say in "
+                                "your reasoning."
+                            )
+                            attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                            if attempt == MAX_ATTEMPTS:
+                                _log_guardrail_rejection(
+                                    task, attempt, "horror_key_not_directional",
+                                    {"wrong_type": wrong_type},
+                                    case_name, run_started_at,
+                                )
+                                shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                                shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                                print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                                return (
+                                    f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                                    f"HORROR KEY light_type was not Directional ({wrong_type})."
+                                )
+                            continue  # skip the judge entirely, retry without burning that call
                         # 2026-11-29, Eran's call: HORROR gets a CEILING here, not a floor — real
                         # cited research (ASC interviews, Dead Space GDC talks, Darkwood/Outlast
                         # postmortems) converged on horror's key needing to stay a SMALL, contained
@@ -1159,10 +1222,18 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         # range=3.200000047683716 against ceiling_range=3.2 exactly — a genuine boundary
                         # hit got rejected on a float-precision artifact, not a real oversized light. 1%
                         # relative tolerance absorbs this without meaningfully loosening the guardrail.
+                        # 2026-11-30, Eran's call (found live): Unity's Light component still
+                        # populates m_Range even on a Directional light (confirmed: a real
+                        # Directional key read back range=10.0), even though range is physically
+                        # inert for Directional (no falloff radius exists). This check must skip
+                        # Directional entirely, or it forces the agent to "narrow" a number that
+                        # does nothing, which only reinforces a wrong mental model of what
+                        # Directional lights even are.
                         oversized = [
                             (a.instance_id, real_range)
                             for a in key_assignments
-                            if (real_range := get_light_properties(a.instance_id).range) is not None
+                            if get_light_properties(a.instance_id).light_type != "Directional"
+                            and (real_range := get_light_properties(a.instance_id).range) is not None
                             and real_range > ceiling_range * 1.01
                         ]
                         if oversized:
@@ -1203,10 +1274,16 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
 
                     else:
                         required_range = required_diagonal * RANGE_DIAGONAL_FRACTION_FLOOR
+                        # 2026-11-30, Eran's call: same Directional-range-is-inert bug as the
+                        # HORROR ceiling above — a NATURALISTIC/RESTRAINED key legitimately using
+                        # Directional (explicitly recommended for those moods) must not get its
+                        # meaningless range field checked against a floor that only makes sense
+                        # for Point/Spot falloff.
                         undersized = [
                             (a.instance_id, real_range)
                             for a in key_assignments
-                            if (real_range := get_light_properties(a.instance_id).range) is not None
+                            if get_light_properties(a.instance_id).light_type != "Directional"
+                            and (real_range := get_light_properties(a.instance_id).range) is not None
                             and real_range < required_range * 0.99
                         ]
                         if undersized:

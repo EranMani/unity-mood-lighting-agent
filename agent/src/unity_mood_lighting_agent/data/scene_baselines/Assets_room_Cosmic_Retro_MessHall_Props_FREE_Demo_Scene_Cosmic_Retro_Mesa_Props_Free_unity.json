@@ -1,7 +1,7 @@
 {
   "lights": [
     {
-      "instance_id": "568105584918926348",
+      "instance_id": "568105584918878678",
       "name": "Point Light (4)",
       "mode": "Realtime",
       "type": "Point",
@@ -16,6 +16,7 @@
       "shadow_type_int": 2,
       "shadow_strength": 0.25,
       "use_color_temperature": true,
+      "enabled": false,
       "pos_x": 5.2,
       "pos_y": 1.3499999,
       "pos_z": -3.19999981,
@@ -24,7 +25,7 @@
       "rot_z": 345.1
     },
     {
-      "instance_id": "568105584918926368",
+      "instance_id": "568105584918878698",
       "name": "Point Light (3)",
       "mode": "Realtime",
       "type": "Point",
@@ -39,6 +40,7 @@
       "shadow_type_int": 1,
       "shadow_strength": 0.95,
       "use_color_temperature": true,
+      "enabled": false,
       "pos_x": 4.1,
       "pos_y": 1.95000029,
       "pos_z": -4.9,
@@ -53,33 +55,50 @@
   "baked_gi": false,
   "scene_path": "Assets/room/Cosmic_Retro_MessHall_Props_FREE/Demo_Scene/Cosmic_Retro_Mesa_Props_Free.unity",
   "color_adjustments": {
-    "post_exposure": 0.39,
-    "contrast": 17.6,
-    "saturation": 7.8,
-    "color_filter_r": 1.0,
-    "color_filter_g": 1.0,
+    "post_exposure": 0.05,
+    "contrast": 28.0,
+    "saturation": -12.0,
+    "color_filter_r": 0.92,
+    "color_filter_g": 0.96,
     "color_filter_b": 1.0
   },
   "vignette": {
     "exists": true,
-    "intensity": 0.0,
-    "smoothness": 0.5
+    "intensity": 0.42,
+    "smoothness": 0.55
   },
   "fog": {
     "enabled": true,
-    "color_r": 0.18565,
-    "color_g": 0.21394,
-    "color_b": 0.26415,
+    "color_r": 0.16,
+    "color_g": 0.19,
+    "color_b": 0.24,
     "mode": "Linear",
-    "density": 0.06,
-    "start_distance": 17.68,
-    "end_distance": 86.31
+    "density": 0.085,
+    "start_distance": 4.5,
+    "end_distance": 11.5
   },
   "ambient": {
-    "intensity": 1.0
+    "intensity": 0.08
   },
   "baseline_brightness": {
-    "mean_brightness": 99.0,
-    "p90": 155.0
+    "mean_brightness": 7.1,
+    "p90": 14.0
+  },
+  "scene_palette": {
+    "dominant": [
+      0.085,
+      0.19,
+      0.229
+    ],
+    "secondary": [
+      0.084,
+      0.104,
+      0.1
+    ],
+    "accent": [
+      0.2,
+      0.149,
+      0.078
+    ]
   }
 }
