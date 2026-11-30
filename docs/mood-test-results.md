@@ -3247,3 +3247,123 @@ NATURALISTIC) deserve the same per-genre split Eran originally asked
 for ("I want an archetype per mood/genre, that is different and
 unique") — horror was the first, proof-of-concept case, not necessarily
 the last.
+
+## 2026-11-30: architecture visualization + 2 structural stability fixes (tool_choice="required", KEY-existence guardrail)
+
+**Why this started.** After the horror archetype work, Eran flagged a
+real, separate concern: the agent loop *felt* unstable across runs —
+good one run, tool failures the next, outright failure the run after
+that, and specifically: the lighting agent randomly produces a full
+key+fill+rim composition, or just a key, or sometimes nothing real at
+all. This is an architecture/process complaint, not a visual-quality
+one, and Eran asked for the actual control flow visualized before
+discussing fixes, not another prose explanation.
+
+**Visualized the real control flow, not a redrawn approximation.** This
+project uses a hand-written Python retry loop (`main.py`), not
+LangGraph — there's no `graph` object to introspect via
+`draw_mermaid_png()`. Read `main.py`'s actual attempt loop top to
+bottom and built an accurate Mermaid flowchart (`docs/agent-loop-flow.mmd`)
+mapping every real branch: prompt build → Lighting Agent LLM call →
+diagnostics (no reject) → 7 sequential deterministic guardrails (grading
+severity, no-transform-change, frame-visibility, contrast-spread,
+key-p90-lift [skipped for horror], key-range floor/ceiling, rim-vs-key
+ratio) → Judge LLM call → pass/retry/give-up. Rendered via
+`npx @mermaid-js/mermaid-cli` to `docs/agent-loop-flow.png`, plus an
+inline interactive HTML version for quick reference
+(`docs/agent-loop-flow.html`).
+
+**The diagram made the real root cause of "instability" visible and
+countable, not just felt**: any ONE of 7 sequential guardrails firing
+burns a whole attempt before the judge ever sees it, and the model
+decides each attempt's path, so which guardrail (if any) fires is
+non-deterministic from run to run. With `MAX_ATTEMPTS=3`, a single
+guardrail trip already drops the effective attempt budget from 3 to 2;
+two trips drop it to 1. Different runs weren't comparing "3 real tries"
+against each other, they were comparing anywhere from 1 to 3, which is
+exactly the "good run / bad run / fails big" pattern Eran described.
+
+**Audited all 7 guardrails for necessity (Eran's explicit ask) before
+touching anything.** Went through each one's origin and evidence; all 7
+trace back to a real, previously-diagnosed failure (none are
+decorative), but guardrail #5 (`KEY_LIGHT_P90_LIFT_FLOOR`) carries a
+long-known whole-frame-percentile blind spot (already excluded for
+horror, previously bit noir) that's worth a real architectural fix
+(per-light ROI brightness check) rather than more per-archetype
+patching — flagged as open debt, not fixed this session.
+
+**Root-caused the single biggest instability contributor**: the
+"placeholder light ID" pattern — the agent sometimes finalizes its
+structured output (`light_role_assignments` claiming `key`/`fill`/`rim`
+roles) against invented ids like `temp_key_1`/`new_key` without having
+called `create_light`/`create_light_near` at all that attempt. Confirmed
+from real logs, not assumed: `verified_changed=[]` across EVERY lever,
+not just lights — the model skipped tool use entirely and wrote a
+*plan* into the final answer as if it were an *action already taken*.
+Nothing in the schema stops this; `instance_id` is just a free-text
+string, never validated against real state until `main.py`'s code-side
+diff catches it after the fact (burning the whole attempt).
+
+**Fix #1 — `tool_choice="required"` on the Lighting Agent
+(`agent.py`), a real SDK primitive, not another prompt plea.** Checked
+the actual installed `agents` SDK source before claiming anything:
+`ModelSettings.tool_choice` accepts `"auto" | "required" | "none" | <a
+specific tool name>`, and `Agent.reset_tool_choice` (default `True`)
+auto-resets the setting back to `"auto"` the instant ANY tool gets used
+(`agents/run_internal/tool_execution.py::maybe_reset_tool_choice`,
+gated on `tool_use_tracker.has_used_tools(agent)`). This means
+`tool_choice="required"` forces at least one real tool call before the
+model is even allowed to produce a response on that turn — output_type
+included, it structurally cannot skip straight to a fictional final
+answer — and it cannot deadlock into an infinite forced-tool-call loop,
+since the very first tool call releases it back to normal behavior.
+Deliberately set to `"required"` (ANY tool), not pinned to a specific
+tool name like `create_light` — not every attempt needs a brand-new
+light (some correctly just retune an existing one), and forcing one by
+name would create a different, worse bug.
+
+**Fix #2 — a new, cheap, early deterministic guardrail: at least one
+real KEY must exist (`main.py`).** Separate, structural gap found while
+auditing the guardrail chain: the existing KEY-range guardrail only
+runs `if key_assignments:` — claiming ZERO key lights at all skipped it
+entirely, meaning a completely unlit scene could theoretically reach
+the judge. Added a guardrail requiring at least one `role=KEY`
+assignment to resolve to a REAL light verified in `real_light_state`
+(not self-report), for EVERY archetype, not just high-contrast ones —
+even SOFT_AMBIENT's own archetype text says "a real, gentle key still
+needs to carve a focal brightness zone." Placed early (right after the
+position/rotation guardrail, before any screenshot capture) since it's
+pure dict lookups, no render cost, and doubles as a second, more
+specific backstop for the placeholder-id bug (clearer message than the
+generic "you didn't move anything" the position guardrail gives).
+
+**Explicitly rejected a broader version of fix #2** that Eran initially
+proposed (require KEY *and* FILL *and* RIM to all exist): FILL and RIM
+being optional is a deliberate, previously-recorded project decision
+("no cap on multiple KEYs... observe real usage before enforcing"), and
+HORROR's own archetype text explicitly says FILL should be avoided
+entirely and RIM skipped "when unsure" — a hard 3-light requirement
+would have directly fought the archetype this whole session was built
+around, the same class of mistake already found and fixed three times
+today. Scoped the hard requirement to KEY only; FILL/RIM stay
+archetype-dependent prose.
+
+**Verified live: both fixes held on the very next real run.** Every
+attempt made real tool calls (zero placeholder ids), the new KEY
+guardrail never had to fire (because it never needed to), attempt 1
+created a real key (range too big, correctly rejected by the existing
+ceiling guardrail), attempt 2 fixed it and reached the judge: **PASS
+7/10** (`contrast_execution=7, color_story_execution=7,
+shadow_structure=7, key_light_dominance=6`). A predictable 2-of-3-attempt
+run, not the random 0-to-3 pattern from before.
+
+**General engineering lesson, not horror-specific**: there's a real
+difference between *hoping* an LLM agent follows an instruction
+("please call create_light before describing your plan") and
+*structurally preventing* the failure at the SDK/schema level
+(`tool_choice="required"`, a verified-state guardrail). This project's
+whole history already leans on the second pattern for OUTPUT
+verification (never trust `lever_accounting`'s self-report, always diff
+real scene state) — this is the same principle applied one layer
+earlier, to ACTION itself, not just to verifying what was claimed
+afterward.

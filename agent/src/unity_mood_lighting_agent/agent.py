@@ -23,7 +23,7 @@ cover what it used to provide, more reliably.
 from enum import Enum
 import re
 
-from agents import Agent
+from agents import Agent, ModelSettings
 from pydantic import BaseModel, Field
 
 from unity_mood_lighting_agent.spatial_agent import format_spatial_breakdown_for_prompt, load_cached_spatial_breakdown
@@ -336,9 +336,16 @@ agent = Agent(
         "the key'): if you add a rim/secondary light at all, it must stay "
         "clearly SUBORDINATE and NARROW — lower intensity than the key, a "
         "tight range/cone that traces one edge or silhouette, not a second "
-        "zone of real illumination. Its only job is a thin depth/edge cue, "
-        "never a second 'pool' that rivals the key's dominance or widens "
-        "the lit fraction of the frame. When unsure, skip it — one "
+        "zone of real illumination. NUMERIC (2026-11-29, added — vague "
+        "'lower than the key' let the agent land at 90% of key and still "
+        "compete, confirmed by the judge flagging this across 4 separate "
+        "runs): rim intensity should be AT MOST ~25-30% of the key's "
+        "intensity, and its color should read dimmer/cooler/more "
+        "desaturated than the key's own color, not equally vivid — a "
+        "guardrail checks the real intensity ratio and will reject a rim "
+        "that's too close to the key. Its only job is a thin depth/edge "
+        "cue, never a second 'pool' that rivals the key's dominance or "
+        "widens the lit fraction of the frame. When unsure, skip it — one "
         "correctly-executed key pool beats a key plus a wavering rim.\n"
         "- RESTRAINED/THREAT (noir, thriller, eerie lab): danger or "
         "tension, very high contrast, high key:fill ratio. The DARK zone "
@@ -512,6 +519,21 @@ agent = Agent(
     ),
     model="gpt-5.4-mini",
     output_type=LightingDecision,
+    # 2026-11-29, Eran's call: SDK-level fix for a real, repeated bug (not an
+    # architecture necessity) — the model occasionally finalized its structured
+    # output describing a plan ("key — ...") with a placeholder instance_id
+    # (e.g. "temp_key_1") without ever calling a tool that attempt at all,
+    # verified_changed=[] across every lever, not just lights. tool_choice=
+    # "required" forces at least one real tool call before the model is even
+    # allowed to produce a response this turn (output_type included) — it
+    # cannot skip straight to a fictional final answer. reset_tool_choice
+    # (Agent default True) auto-resets to "auto" the moment any tool is used
+    # (agents/run_internal/tool_execution.py's maybe_reset_tool_choice), so
+    # this can't loop forever forcing tool calls, it only blocks the zero-
+    # tool-call turn. Deliberately "required" (any tool), NOT a specific tool
+    # name like create_light — not every attempt needs a brand-new light,
+    # pinning to one tool name would force unnecessary light creation instead.
+    model_settings=ModelSettings(tool_choice="required"),
     tools=[
         set_object_transform,
         set_light_properties,

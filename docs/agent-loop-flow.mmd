@@ -1,0 +1,65 @@
+flowchart TD
+  START(["run(task) start"]) --> SETUP["Setup (once):<br/>capture baseline screenshot<br/>disable 77 original lights<br/>heal/load spatial-breakdown cache"]
+  SETUP --> LOOP{{"Attempt loop<br/>1..MAX_ATTEMPTS=3"}}
+
+  LOOP --> BUILD["Build prompt:<br/>scene context + task text<br/>+ attempt-1 / stall-detection / lever-usage notes<br/>+ current screenshot"]
+  BUILD --> AGENT[["LLM call #1<br/>Lighting Agent<br/>Runner.run(agent, prompt)"]]
+  AGENT --> DECISION["LightingDecision:<br/>mood_breakdown, light_role_assignments,<br/>lever_accounting, judge_feedback_acks, reasoning"]
+
+  DECISION --> DIAG["Diagnostics only (never reject):<br/>disable UNUSED lights (agent's own only)<br/>read REAL light state per light<br/>key:fill ratio vs target (no guardrail yet)<br/>verified lever diff vs self-report -&gt; MISMATCH log<br/>judge-ack vs verified diff -&gt; MISMATCH log"]
+
+  DIAG --> G1{{"Guardrail 1<br/>grading severity &gt;= 3.9?<br/>(pure arithmetic, pre-render)"}}
+  G1 -- reject --> RJ1["feedback to agent,<br/>skip judge, retry"]
+  G1 -- ok --> G2{{"Guardrail 2<br/>position/rotation never<br/>touched this attempt?<br/>(1-shot exempt if it's the direct,<br/>verified fix to a range-only reject)"}}
+  G2 -- reject --> RJ2["feedback to agent,<br/>skip judge, retry"]
+  G2 -- ok --> CAP["capture post-attempt screenshot"]
+  CAP --> G3{{"Guardrail 3<br/>frame near-black /<br/>unreadable?"}}
+  G3 -- reject --> RJ3["feedback to agent,<br/>skip judge, retry"]
+  G3 -- ok --> HC{{"requires_high_contrast?"}}
+  HC -- "no" --> JUDGE
+  HC -- "yes" --> G4{{"Guardrail 4<br/>no real brightness<br/>spread (flat/uniform)?"}}
+  G4 -- reject --> RJ4["feedback to agent,<br/>skip judge, retry"]
+  G4 -- ok --> HORROR1{{"archetype == HORROR?"}}
+  HORROR1 -- "no" --> G5{{"Guardrail 5<br/>key's lit zone doesn't<br/>clear scene baseline p90?"}}
+  G5 -- reject --> RJ5["feedback to agent,<br/>skip judge, retry"]
+  G5 -- ok --> G6
+  HORROR1 -- "yes (skip G5, same<br/>whole-frame-percentile<br/>blind spot that bit noir)" --> G6
+  G6{{"Guardrail 6<br/>KEY range vs room diagonal:<br/>HORROR = reject if TOO BIG (&gt;25%)<br/>others = reject if TOO SMALL (&lt;25%)"}}
+  G6 -- reject --> RJ6["feedback to agent,<br/>mark range_only_fix_expected,<br/>skip judge, retry"]
+  G6 -- ok --> HORROR2{{"archetype == HORROR AND<br/>both a KEY and a RIM<br/>exist this attempt?"}}
+  HORROR2 -- "no" --> JUDGE
+  HORROR2 -- "yes" --> G7{{"Guardrail 7 (new, 2026-11-29)<br/>rim intensity &gt; 35% of key's?"}}
+  G7 -- reject --> RJ7["feedback to agent,<br/>skip judge, retry"]
+  G7 -- ok --> JUDGE
+
+  JUDGE[["LLM call #2<br/>Judge Agent<br/>judge_mood_match()<br/>stateless, fresh every single time"]]
+  JUDGE --> SCORE["4 craft axes -&gt; mood_match_score<br/>computed in CODE, not the model's own number"]
+  SCORE --> PASS{{"passed? (score &gt;= 6)"}}
+  PASS -- "yes" --> SUCCESS(["return: Success"])
+  PASS -- "no" --> MAXJ{{"attempt == MAX_ATTEMPTS?"}}
+  MAXJ -- "yes" --> GIVEUPJ(["return: Gave up,<br/>last judge score + reasoning"])
+  MAXJ -- "no" --> LOOP
+
+  RJ1 --> MAXG{{"attempt == MAX_ATTEMPTS?"}}
+  RJ2 --> MAXG
+  RJ3 --> MAXG
+  RJ4 --> MAXG
+  RJ5 --> MAXG
+  RJ6 --> MAXG
+  RJ7 --> MAXG
+  MAXG -- "yes" --> GIVEUPG(["return: Gave up,<br/>guardrail rejection (NEVER reached judge)"])
+  MAXG -- "no" --> LOOP
+
+  classDef llm fill:#4c6ef5,color:#fff,stroke:#1864ab,stroke-width:2px;
+  classDef guard fill:#343a40,color:#fff,stroke:#868e96;
+  classDef reject fill:#c92a2a,color:#fff,stroke:#862e2e;
+  classDef ok fill:#2f9e44,color:#fff;
+  classDef fail fill:#e8590c,color:#fff;
+  classDef diag fill:#1c2b36,color:#ced4da,stroke:#495057;
+
+  class AGENT,JUDGE llm;
+  class G1,G2,G3,G4,G5,G6,G7,HC,HORROR1,HORROR2,PASS,MAXJ,MAXG guard;
+  class RJ1,RJ2,RJ3,RJ4,RJ5,RJ6,RJ7 reject;
+  class SUCCESS ok;
+  class GIVEUPJ,GIVEUPG fail;
+  class DIAG,DECISION diag;

@@ -919,6 +919,51 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     )
                 continue  # skip the judge entirely, retry without burning that call
 
+            # 2026-11-29, Eran's call: a completely unlit scene (zero real KEY light) could
+            # previously sail straight to the judge — the range guardrail above only runs
+            # `if key_assignments:`, so claiming NO key at all skipped it entirely. Cheap, early,
+            # no screenshot needed: at least one role=KEY assignment must resolve to a REAL light
+            # that actually exists this attempt (verified against real_light_state, not self-report)
+            # for EVERY archetype, not just high-contrast ones -- even SOFT_AMBIENT's own
+            # instructions say "a real, gentle key still needs to carve a focal brightness zone".
+            # Also serves as a second, more specific backstop for the placeholder-instance_id bug
+            # (agent describes a plan without ever calling create_light) now that
+            # tool_choice="required" should mostly prevent it at the source.
+            real_light_ids_this_attempt = {s["instance_id"] for s in real_light_state}
+            has_real_key = any(
+                a.role == LightRole.KEY and a.instance_id in real_light_ids_this_attempt
+                for a in decision.light_role_assignments
+            )
+            if not has_real_key:
+                claimed_key_ids = [a.instance_id for a in decision.light_role_assignments if a.role == LightRole.KEY]
+                print(
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} no real KEY light exists "
+                    f"(claimed KEY id(s)={claimed_key_ids or 'none'}, none resolve to a real light "
+                    "this attempt) — skipping judge call"
+                )
+                feedback = (
+                    f"You claimed KEY role(s) for {claimed_key_ids or 'nothing'}, but none of those "
+                    "resolve to a REAL light that actually exists in the scene right now (verified "
+                    "from real state, not your own report) — either you never called create_light/"
+                    "create_light_near this attempt, or you referenced an id that doesn't exist. Every "
+                    "mood needs at least one real KEY light carving a real focal brightness zone, even "
+                    "low-contrast moods. Call create_light/create_light_near FIRST, use the REAL id it "
+                    "returns in light_role_assignments, never invent a placeholder id."
+                )
+                attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                if attempt == MAX_ATTEMPTS:
+                    _log_guardrail_rejection(
+                        task, attempt, "no_real_key_light", {"claimed_key_ids": claimed_key_ids}, case_name, run_started_at,
+                    )
+                    result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
+                    shutil.copyfile(result_shot.path, latest_dir / "result.png")
+                    print(f"[screenshot] result saved: {result_shot.path} (+ latest/)")
+                    return (
+                        f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                        f"no real KEY light exists (claimed {claimed_key_ids or 'none'})."
+                    )
+                continue  # skip the judge entirely, retry without burning that call
+
             # Guardrail: check the ACTUAL rendered pixels before paying
             # for the judge LLM call. Found live that per-field clamps
             # can't catch this — a compound stack of individually
@@ -1200,6 +1245,69 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     f"{required_range:.1f})."
                                 )
                             range_only_fix_expected = True
+                            continue  # skip the judge entirely, retry without burning that call
+
+            # 2026-11-29, Eran's call: rim/secondary light competing with the key is the single
+            # most-repeated specific complaint across 4 separate passing/near-passing horror runs
+            # (judge's own words, more than once: "the rim is competing with the key", "too present
+            # for a subordinate cue") -- it was costing both color_story_execution and
+            # key_light_dominance every time, even after the archetype's prose said rim should stay
+            # "subordinate". Prose alone wasn't enough (same class of gap as KEY range earlier this
+            # session -- concept right, no number to check against), so this is now a real verified
+            # guardrail, not just an instruction. Scoped to HORROR for now since that's the only
+            # archetype with real evidence of this failure; generalize later if it recurs elsewhere.
+            if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
+                rim_assignments = [a for a in decision.light_role_assignments if a.role == LightRole.RIM]
+                key_assignments_for_rim_check = [a for a in decision.light_role_assignments if a.role == LightRole.KEY]
+                if rim_assignments and key_assignments_for_rim_check:
+                    key_intensities = [
+                        v for a in key_assignments_for_rim_check
+                        if (v := get_light_properties(a.instance_id).intensity) is not None
+                    ]
+                    if key_intensities:
+                        max_key_intensity = max(key_intensities)
+                        # Ceiling set a bit above the archetype's own stated 25-30% target (same
+                        # "ceiling above the style target" pattern as the range guardrail) for
+                        # guardrail slack, plus a small relative tolerance for float round-trip.
+                        rim_ceiling = max_key_intensity * 0.35 * 1.01
+                        competing_rims = [
+                            (a.instance_id, real_intensity)
+                            for a in rim_assignments
+                            if (real_intensity := get_light_properties(a.instance_id).intensity) is not None
+                            and real_intensity > rim_ceiling
+                        ]
+                        if competing_rims:
+                            print(
+                                f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR rim light "
+                                f"competing with key ({competing_rims}, need <= {rim_ceiling:.1f} = "
+                                f"35% of key intensity {max_key_intensity:.1f}) — skipping judge call"
+                            )
+                            feedback = (
+                                f"Your claimed RIM light(s) {[c[0] for c in competing_rims]} have "
+                                f"intensity {[c[1] for c in competing_rims]}, but the key's real "
+                                f"intensity is {max_key_intensity:.1f} — a rim must stay at most ~35% "
+                                "of the key's intensity to read as a subordinate edge cue, not a "
+                                "second source rivaling the key. This is the exact pattern a judge has "
+                                "flagged repeatedly on this archetype ('rim competing with the key', "
+                                "'too present for a subordinate cue'). Step the rim's intensity down, "
+                                "dim/desaturate its color relative to the key, or remove it entirely if "
+                                "it isn't earning its place."
+                            )
+                            attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                            if attempt == MAX_ATTEMPTS:
+                                _log_guardrail_rejection(
+                                    task, attempt, "horror_rim_competing_with_key",
+                                    {"competing_rims": competing_rims, "rim_ceiling": rim_ceiling, "max_key_intensity": max_key_intensity},
+                                    case_name, run_started_at,
+                                )
+                                shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                                shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                                print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                                return (
+                                    f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                                    f"HORROR rim light competing with key ({competing_rims}, needed <= "
+                                    f"{rim_ceiling:.1f})."
+                                )
                             continue  # skip the judge entirely, retry without burning that call
 
             # Hand the judge the same real scene state the agent's own
