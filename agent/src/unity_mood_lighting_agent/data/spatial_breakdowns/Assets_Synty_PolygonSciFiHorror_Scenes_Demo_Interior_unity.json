@@ -1,53 +1,53 @@
 {
-  "reasoning": "The shot shows a compact central table area with clear open space above it, plus surrounding wall structures and side alcoves that give several distinct places for a light to sit without intersecting geometry. The visible scene is mostly centered on the table, with secondary opportunities along the left doorway, right wall panel area, and the rear corridor/opening. I chose anchors only from in-view objects and spread them across the visible room.",
+  "reasoning": "The shot is dominated by the central command table area, with additional visible anchors along the rear wall, left-side machinery, and the right-side alcove/bed cluster. Good lighting targets should be spread across these visible zones so future decisions can choose between center, back wall, left edge, and right edge placements without clustering.",
   "anchors": [
     {
-      "anchor_object": "568105584919217820",
-      "anchor_name": "Point Light (9)",
-      "traits": "Compact object near the central table zone; plenty of open space around it for a nearby light, good as a local center anchor.",
-      "suggested_light_position_x": 0.45,
+      "anchor_object": "SM_Prop_Table_02",
+      "anchor_name": "SM_Prop_Table_02",
+      "traits": "Large central fixture in the middle of the visible room, with open space around it for a light to sit just off the tabletop edge or above it without intersecting nearby seats.",
+      "suggested_light_position_x": 0.0,
       "suggested_light_position_y": 2.2,
-      "suggested_light_position_z": -7.1
+      "suggested_light_position_z": -7.5
     },
     {
-      "anchor_object": "568105584919224464",
-      "anchor_name": "Reflection Probe",
-      "traits": "Small, isolated object slightly left of center; sits in a relatively open volume with room for a light offset above/aside it.",
-      "suggested_light_position_x": -2.1,
-      "suggested_light_position_y": 2.8,
-      "suggested_light_position_z": -6.2
+      "anchor_object": "SM_Bld_Wall_Reactor_02",
+      "anchor_name": "SM_Bld_Wall_Reactor_02",
+      "traits": "Back-wall mounted structure on the rear center line; broad, vertical surface with clear space immediately in front for a wall-wash or backlight placement.",
+      "suggested_light_position_x": 0.8,
+      "suggested_light_position_y": -8.2,
+      "suggested_light_position_z": -37.8
     },
     {
-      "anchor_object": "568105584919221172",
-      "anchor_name": "Point Light (38)",
-      "traits": "Left-mid visible anchor in a more open side area; near a transition between the main room and the left passage, with side space available.",
-      "suggested_light_position_x": -7.1,
-      "suggested_light_position_y": 2.3,
-      "suggested_light_position_z": -19.1
+      "anchor_object": "SM_Prop_Kiosk_07",
+      "anchor_name": "SM_Prop_Kiosk_07",
+      "traits": "Compact object near the left visible edge of the shot, tucked into a side cluster; good for a small accent light placed slightly outward from the wall.",
+      "suggested_light_position_x": -5.0,
+      "suggested_light_position_y": -7.8,
+      "suggested_light_position_z": -17.0
     },
     {
-      "anchor_object": "568105584919208836",
-      "anchor_name": "Point Light (21)",
-      "traits": "Central-back visible anchor along the rear passage line; relatively isolated with open floor space around it for a light placed just off-axis.",
-      "suggested_light_position_x": 0.55,
-      "suggested_light_position_y": 2.9,
-      "suggested_light_position_z": -15.4
+      "anchor_object": "SM_Bld_Wall_Alcove_01",
+      "anchor_name": "SM_Bld_Wall_Alcove_01",
+      "traits": "Right-side wall recess with adjacent props, sitting apart from the center and offering a clear side-zone anchor for a light positioned just off the wall plane.",
+      "suggested_light_position_x": 11.2,
+      "suggested_light_position_y": 1.8,
+      "suggested_light_position_z": -21.2
     },
     {
-      "anchor_object": "568105584919217196",
-      "anchor_name": "Point Light (72)",
-      "traits": "Right-side visible anchor in a denser wall-edge zone; close to the room boundary, so a light can sit just outside the wall line for a side placement.",
-      "suggested_light_position_x": 15.8,
-      "suggested_light_position_y": 2.8,
-      "suggested_light_position_z": -18.2
+      "anchor_object": "SM_Prop_Weapon_Rack_01",
+      "anchor_name": "SM_Prop_Weapon_Rack_01",
+      "traits": "Slim, isolated foreground-back cluster near the rear-left/center depth; enough clearance nearby for a focused light without clipping the rack geometry.",
+      "suggested_light_position_x": 4.8,
+      "suggested_light_position_y": 1.8,
+      "suggested_light_position_z": -36.0
     },
     {
-      "anchor_object": "568105584919222918",
-      "anchor_name": "Point Light (129)",
-      "traits": "Far-right rear visible anchor near the outer edge of the shot; good for a light positioned nearby in the open space in front of that wall section.",
-      "suggested_light_position_x": 15.9,
-      "suggested_light_position_y": 2.7,
-      "suggested_light_position_z": -38.2
+      "anchor_object": "SM_Prop_Bench_01",
+      "anchor_name": "SM_Prop_Bench_01",
+      "traits": "Long seated prop group on the right side of the room, relatively open around its outer edge and suitable for a side fill or low placement beside the bench line.",
+      "suggested_light_position_x": 16.8,
+      "suggested_light_position_y": 1.8,
+      "suggested_light_position_z": -19.9
     }
   ]
 }

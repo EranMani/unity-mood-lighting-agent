@@ -43,9 +43,11 @@ from pydantic import BaseModel, Field
 
 from unity_mood_lighting_agent.unity_bridge import (
     BOUNDS_VOLUME_PROMPT_FLOOR,
+    EmissiveMaterialInfo,
     capture_game_view,
     get_scene_bounds,
     image_to_data_url,
+    list_emissive_materials,
     list_scene_transforms,
 )
 
@@ -83,6 +85,16 @@ class SpatialBreakdown(BaseModel):
 
     reasoning: str = Field(description="Your overall read of the room's layout and spatial opportunities, before listing anchors.")
     anchors: list[SpatialAnchor] = Field(description="3-6 candidate lighting anchors spanning DIFFERENT parts of the room, not clustered together.")
+    emissive_objects: list[EmissiveMaterialInfo] = Field(
+        default_factory=list,
+        description="2026-11-30, Eran's call: every object whose material has real-time emission enabled, "
+        "a candidate pool for the lighting agent's own set_emissive_properties tool — NOT LLM-reasoned "
+        "(computed deterministically by list_emissive_materials(), the spatial agent's own reasoning never "
+        "touches this field), since 'does this shader keyword exist' is a plain boolean, not a judgment call. "
+        "Deduped by base name just like anchors. The lighting agent still decides which of these are worth "
+        "touching by cross-referencing against its own camera screenshot — material color alone can't tell "
+        "you which object visibly glows when many objects share one atlas material (confirmed live).",
+    )
 
 
 spatial_agent = Agent(
@@ -146,7 +158,32 @@ def load_cached_spatial_breakdown(scene_path: str, live_scene: list | None = Non
             print(f"[spatial] healed stale anchor '{a.anchor_name}': cached id {a.anchor_object} -> live id {live_id}")
             a = a.model_copy(update={"anchor_object": live_id})
         resolved_anchors.append(a)
-    return breakdown.model_copy(update={"anchors": resolved_anchors})
+    # Same stale-id healing as anchors above — emissive_objects' instance_ids
+    # are just as session-dynamic (2026-11-30, added alongside the emissive
+    # feature; this cache has no expiry, so skipping this would reproduce
+    # the exact "no object with instance_id ... found" failure anchors had).
+    #
+    # FIX (2026-11-30, found live): can't reuse live_by_name (built from
+    # list_scene_transforms(), which only enumerates COLLIDER-bearing
+    # objects) here — confirmed live that 3/19 real emissive candidates on
+    # the Cosmic Retro Mesa scene have no collider and were being silently
+    # dropped every single attempt as "no longer in the live scene" even
+    # though they genuinely are. list_emissive_materials() scans ALL
+    # Renderers directly (the same population emissive_objects was built
+    # from in the first place), so heal against THAT, not the collider-
+    # filtered transform list.
+    live_emissive_by_name = {m.name: m.instance_id for m in list_emissive_materials()}
+    resolved_emissive = []
+    for m in breakdown.emissive_objects:
+        live_id = live_emissive_by_name.get(m.name)
+        if live_id is None:
+            print(f"[spatial] dropping stale cached emissive object '{m.name}' (instance_id={m.instance_id}) — no longer in the live scene")
+            continue
+        if live_id != m.instance_id:
+            print(f"[spatial] healed stale emissive object '{m.name}': cached id {m.instance_id} -> live id {live_id}")
+            m = m.model_copy(update={"instance_id": live_id})
+        resolved_emissive.append(m)
+    return breakdown.model_copy(update={"anchors": resolved_anchors, "emissive_objects": resolved_emissive})
 
 
 async def ensure_spatial_breakdown(scene_path: str) -> SpatialBreakdown:
@@ -208,6 +245,24 @@ async def ensure_spatial_breakdown(scene_path: str) -> SpatialBreakdown:
     result = await Runner.run(spatial_agent, prompt)
     breakdown: SpatialBreakdown = result.final_output
 
+    # 2026-11-30, Eran's call: emissive detection is deterministic (a plain
+    # shader-keyword check, no judgment involved), computed in Python and
+    # FORCED here regardless of whatever the LLM did with this field in its
+    # own output — same "verify, don't trust the model" pattern as every
+    # other checkable field in this project. Deduped by base name, same
+    # reasoning as deduped_scene above (dozens of identical floor/wall
+    # tiles sharing one material add no new candidate beyond the first).
+    emissive_raw = list_emissive_materials()
+    seen_emissive_base_names: set[str] = set()
+    deduped_emissive = []
+    for m in emissive_raw:
+        base_name = re.sub(r" \(\d+\)$", "", m.name)
+        if base_name in seen_emissive_base_names:
+            continue
+        seen_emissive_base_names.add(base_name)
+        deduped_emissive.append(m)
+    breakdown = breakdown.model_copy(update={"emissive_objects": deduped_emissive})
+
     os.makedirs(_SPATIAL_DIR, exist_ok=True)
     with open(_spatial_path_for_scene(scene_path), "w", encoding="utf-8") as f:
         f.write(breakdown.model_dump_json(indent=2))
@@ -222,9 +277,24 @@ def format_spatial_breakdown_for_prompt(breakdown: SpatialBreakdown) -> str:
         f"Suggested light position near it: ({a.suggested_light_position_x}, {a.suggested_light_position_y}, {a.suggested_light_position_z})."
         for a in breakdown.anchors
     ]
+    emissive_lines = [
+        f"- {m.name} (instance_id={m.instance_id}, material_index={m.material_index}, "
+        f"material={m.material_name}): current emission color ({m.emission_r:.2f}, {m.emission_g:.2f}, {m.emission_b:.2f})"
+        for m in breakdown.emissive_objects
+    ]
+    emissive_section = (
+        "\n\nEMISSIVE OBJECTS (2026-11-30, Eran's call — deterministic scan, not mood-reasoned: every "
+        "object whose material has real-time emission actually enabled, a candidate pool for "
+        "set_emissive_properties. IMPORTANT: many of these can share ONE atlas material (confirmed live "
+        "on this scene, 37 objects sharing one material, all reporting the SAME color here) — this list "
+        "alone can't tell you which object VISIBLY glows, cross-reference it against what you actually see "
+        "lit up in your own camera screenshot before picking one. set_emissive_properties is scoped via "
+        "MaterialPropertyBlock to ONLY the one object/material_index you target, other objects sharing the "
+        "same material are never affected):\n" + "\n".join(emissive_lines)
+    ) if emissive_lines else ""
     return (
         "Spatial ground-base analysis (computed once for this scene, geometry-only, "
         "NOT mood-specific — cross-reference with your own archetype/mood judgment "
         "for which anchor and technique actually fits THIS task):\n"
-        f"{breakdown.reasoning}\n" + "\n".join(lines)
+        f"{breakdown.reasoning}\n" + "\n".join(lines) + emissive_section
     )

@@ -74,6 +74,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     get_skybox,
     get_vignette,
     image_to_data_url,
+    list_emissive_materials,
     list_scene_transforms,
     open_scene,
     restore_scene_baseline,
@@ -194,6 +195,17 @@ def _snapshot_lever_state() -> dict:
     color = get_color_adjustments()
     vignette = get_vignette()
     fog = get_fog()
+    # 2026-11-30, Eran's call: emissive is a full scene-wide scan every
+    # snapshot (not scoped to AGENT_LIGHT_PREFIX like lights above, since
+    # emissive edits target EXISTING props, not agent-created objects) —
+    # still cheap, list_emissive_materials() is ONE eval round trip
+    # covering every renderer in C#, not an N-object loop like the old
+    # per-light get_light_properties() cost this function's docstring
+    # already warns about.
+    emissive = {
+        (m.instance_id, m.material_index): (round(m.emission_r, 3), round(m.emission_g, 3), round(m.emission_b, 3))
+        for m in list_emissive_materials()
+    }
     return {
         "lights": lights,
         "ambient": round(get_ambient().intensity, 4),
@@ -201,6 +213,7 @@ def _snapshot_lever_state() -> dict:
         "color_adjustments": color.model_dump(),
         "vignette": vignette.model_dump(),
         "fog": fog.model_dump(),
+        "emissive": emissive,
     }
 
 
@@ -245,6 +258,16 @@ def _diff_levers(before: dict, after: dict) -> set[str]:
         or before["fog"] != after["fog"]
     ):
         changed.add("global_grading")
+    # Same before/after-key-presence handling as lights above — an
+    # object whose emissive candidacy appeared/vanished between snapshots
+    # (e.g. a different scene) isn't itself a change worth flagging, only
+    # a genuinely DIFFERENT color on a key present in both counts.
+    before_emissive = before.get("emissive", {})
+    after_emissive = after.get("emissive", {})
+    for key in set(before_emissive) & set(after_emissive):
+        if before_emissive[key] != after_emissive[key]:
+            changed.add("emissive")
+            break
     return changed
 
 
@@ -368,6 +391,13 @@ def _describe_lever_diff(before: dict, after: dict) -> str:
         field_diffs = [f"{k}: {b[k]} -> {a[k]}" for k in b if b.get(k) != a.get(k)]
         if field_diffs:
             lines.append(f"    {key}: " + "; ".join(field_diffs))
+    before_emissive = before.get("emissive", {})
+    after_emissive = after.get("emissive", {})
+    for emissive_key in set(before_emissive) & set(after_emissive):
+        b, a = before_emissive[emissive_key], after_emissive[emissive_key]
+        if b != a:
+            instance_id, material_index = emissive_key
+            lines.append(f"    emissive {instance_id} (material_index={material_index}): {b} -> {a}")
     return "\n".join(lines) if lines else "    (no scene-state change detected)"
 
 
@@ -421,6 +451,7 @@ def _serialize_decision(
         f"YOUR DECISION (attempt {attempt}):\n"
         f"Reasoning: {decision.reasoning}\n\n"
         f"Your role assignments:\n{role_json}\n\n"
+        f"Your emissive adjustments: {[a.model_dump() for a in decision.emissive_adjustments] or '(none this attempt)'}\n\n"
         f"VERIFIED changes (real scene diff, not self-report):\n"
         f"levers changed: {sorted(attempt_levers)}\n"
         f"lights created: {sorted(created_lights)}\n"
@@ -934,6 +965,50 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     return (
                         f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
                         "no light position/rotation was ever changed."
+                    )
+                continue  # skip the judge entirely, retry without burning that call
+
+            # Hard guardrail (2026-11-30, Eran's explicit call: "force it by
+            # adding as a real lever") — mirrors no_transform_change above
+            # exactly, same proven mechanism, same reason it's needed: found
+            # live that across a full 3-attempt horror run, the agent never
+            # once called set_emissive_properties despite EMISSIVE existing
+            # in the Lever enum and full prose guidance in the instructions
+            # — the enum entry alone, with no hard check behind it, changed
+            # nothing (score plateaued 5->5->6 purely on light retuning,
+            # exactly the "same 1-2 levers harder" pattern the Lever enum
+            # was originally built to break). Gated on real candidates
+            # actually existing in THIS scene (list_emissive_materials(),
+            # not the cached/deduped spatial breakdown, so it can't be
+            # fooled by a stale empty cache) — a scene with zero emissive
+            # material would make this an impossible, not a safety, check.
+            emissive_candidates_exist = len(list_emissive_materials()) > 0
+            if emissive_candidates_exist and "emissive" not in attempt_levers:
+                print(
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} changed no emissive material "
+                    "— rejected before judge call"
+                )
+                feedback = (
+                    "Your last attempt did not touch any object's emissive material (verified from "
+                    "real scene state, not your own report) — this scene has real emissive candidates "
+                    "available (see SCENE EMISSIVE OBJECTS in your context) and EMISSIVE is now a hard "
+                    "requirement, not optional. You MUST call set_emissive_properties on at least one "
+                    "real candidate this attempt, in addition to whatever else you do. Cross-reference "
+                    "the candidate list against what you actually see glowing in your own camera "
+                    "screenshot to pick a sensible target — you do not have to make it dramatic, but "
+                    "you do have to genuinely use the tool."
+                )
+                attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                if attempt == MAX_ATTEMPTS:
+                    _log_guardrail_rejection(
+                        task, attempt, "no_emissive_change", {}, case_name, run_started_at,
+                    )
+                    result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
+                    shutil.copyfile(result_shot.path, latest_dir / "result.png")
+                    print(f"[screenshot] result saved: {result_shot.path} (+ latest/)")
+                    return (
+                        f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                        "no emissive material was ever touched despite real candidates existing."
                     )
                 continue  # skip the judge entirely, retry without burning that call
 

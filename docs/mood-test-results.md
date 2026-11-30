@@ -3850,3 +3850,158 @@ Directional-key pivot began.
 real-time GI (SCGI) for the live testing/iteration loop. Baked lightmaps
 or Adaptive Probe Volumes remain a real future option for a production
 (non-iterating) final-lighting mode, deliberately deferred, not built.
+
+## 2026-11-30 (continued, late session): emissive material control — the full flow, 3 real bugs found in sequence, final verification
+
+**Why this started.** Eran's own reaction to the 7/10 GI result: looks
+better, but why only 7/10, and the `bounce_intensity`/"Indirect
+Multiplier" lever "doesn't affect anything really" — proposed controlling
+a prop's own self-illuminating material (e.g. the arcade screen) as a
+more dramatic, more directly controllable horror lever, independent of
+whatever GI is or isn't doing. GI's own contribution was explicitly
+parked per Eran's request ("i would like to go back to gi contribution
+later"), not solved — see the open item below.
+
+### 1. The flow, designed before any code (Eran's own proposal)
+
+Eran's own words, implemented essentially verbatim: the spatial agent
+(already geometry/placement-only, mood-blind) scans every object for a
+material with emission actually enabled, records an "emissive dict." The
+lighting agent sees this dict, reasons about placement/narrative job,
+picks a target, and edits it via `MaterialPropertyBlock` — scoped to
+ONLY the selected renderer/material slot, since real asset packs commonly
+share ONE atlas material across dozens of unrelated props (confirmed
+live: all 37 renderers in this scene share one material, reporting an
+identical base color regardless of which one visibly glows).
+
+Built: `list_emissive_materials()`/`get_emissive_properties()`/
+`set_emissive_properties()` in `unity_bridge.py`; `SpatialBreakdown.
+emissive_objects` in `spatial_agent.py` (computed deterministically in
+Python, overridden after every LLM call, never LLM-reasoned — "does a
+shader keyword exist" needs no judgment call); a new `set_emissive_
+properties` tool in `tools.py` exposed to the lighting agent; a 9th
+`Lever.EMISSIVE` entry, an `EmissiveAdjustment` structured-output field,
+and full prose guidance (intensity 1.0-3.0 modest glow, 4-8+ dramatic
+beacon) in `agent.py`. Closed a real leak while building this:
+`MaterialPropertyBlock` isn't part of the serialized scene, so nothing
+was resetting emissive state between cases/runs — extended
+`capture_scene_baseline()`/`restore_scene_baseline()` to capture and
+restore it, verified via a real capture→mutate(green)→restore→back-to-
+original round trip.
+
+### 2. First real eval run: mechanically correct, never exercised
+
+First full horror eval with the feature wired: **PASS 6/10** (down
+slightly from the 7/10 GI reference, noise-level, not causal). The agent
+never once called `set_emissive_properties` across all 3 attempts —
+`lever_accounting` only showed the same light-retuning levers as before,
+the exact "pushing the same 1-2 levers harder" pattern the `Lever` enum
+was originally built to prevent, except this time the enum entry alone,
+with no hard guardrail behind it, changed nothing. Also found live: 3 of
+19 emissive candidates were silently dropped from the cached list every
+attempt ("dropping stale cached emissive object ... no longer in the
+live scene") even though they genuinely existed.
+
+Eran's call: fix the drop, and force engagement the same way
+`no_transform_change` already proved works — a real hard guardrail, not
+a stronger-worded instruction.
+
+### 3. Bug #1 — collider-filtered stale-ID healing
+
+Root cause of the dropped candidates: `spatial_agent.py`'s cache-healing
+logic resolved every cached object's instance_id against
+`list_scene_transforms()`, which only enumerates COLLIDER-bearing
+objects — but `list_emissive_materials()` scans ALL Renderers, a
+different, larger population. Objects with emission but no collider
+never resolved. Fixed by healing emissive entries against a fresh
+`list_emissive_materials()` call instead (the correct, matching
+population). Verified: all 19/19 candidates resolve now, zero dropped.
+
+### 4. The forcing guardrail, added the same way `no_transform_change` works
+
+New hard guardrail in `main.py`: if the scene has real emissive
+candidates (checked live via `list_emissive_materials()`, not the
+cached/healable breakdown, so a stale empty cache can't fake "no
+candidates") and the verified diff shows no emissive change this
+attempt, reject before the judge call — same mechanism, same wording
+pattern as the existing transform guardrail.
+
+### 5. Bug #2 — the tool itself had the same collider-filter bug
+
+Re-running immediately surfaced a second, different instance of bug #1:
+`set_emissive_properties`'s own implementation in `tools.py` resolved
+`target` against `list_scene_transforms()` too — the exact same wrong
+population, just in the tool's execution path instead of the cache's
+healing path. A real attempt that genuinely tried to target a
+collider-less candidate got a silent `"Error: no object found"` back and
+never recovered, burning all 3 attempts on the new guardrail. Fixed by
+resolving against `list_emissive_materials()`'s own population instead
+— confirmed via a direct manual call on the exact object that had failed.
+
+### 6. Bug #3 — the real one, found only by instrumenting the actual tool call
+
+Re-running again still failed, but differently and more confusingly: the
+model's own `judge_feedback_acknowledgments`/reasoning confidently
+claimed "I used the projector as a real practical emissive" and "I
+pushed the arcade screen's emission colder/brighter," nearly verbatim
+across 2 separate attempts, while the verified diff kept showing
+`verified_changed=[]` and `MISMATCH=['emissive']` — looking exactly like
+the project's known "describes a tool call without invoking it" failure
+class.
+
+Added temporary print instrumentation directly in the tool function to
+settle it definitively, rather than guess. Result: the tool WAS being
+called, and WAS genuinely mutating the material (confirmed real before/
+after emission values in the logs) — so the model wasn't lying. The real
+bug was one level deeper: `list_emissive_materials()`'s C# query read
+`material.GetColor("_EmissionColor")` — the SHARED MATERIAL ASSET's own
+static color — completely blind to any per-renderer
+`MaterialPropertyBlock` override `set_emissive_properties()` applies.
+Since `_snapshot_lever_state()` (the ground-truth diff source) was built
+on top of this same function, both the "before" and "after" snapshots
+were reading the identical dead static value regardless of what the tool
+actually did — a genuinely successful edit looked like no edit at all.
+
+Fixed by rewriting the C# query to check the renderer's own
+`MaterialPropertyBlock` first (mirroring `get_emissive_properties()`'s
+own per-object logic, just batched across every renderer in one eval
+call instead of N round trips). Verified directly: `list_emissive_
+materials()` now correctly reports an override value after a manual
+`set_emissive_properties` call, instead of the dead `(1,1,1)` default.
+
+### 7. Final result
+
+Re-ran once more with all 3 fixes active: **PASS 6/10**
+(`contrast_execution=6, color_story_execution=8, shadow_structure=5,
+key_light_dominance=5`). The guardrail now behaves exactly right —
+rejects attempt 1 for genuinely not touching emissive, lets attempts 2-3
+through once genuinely used, `self_reported_changed` matches
+`verified_changed` with zero MISMATCH from attempt 2 onward. The real
+diff line confirms it: `emissive 1099511690740 (material_index=0):
+(1.0, 1.0, 1.0) -> (0.336, 2.016, 2.52)`.
+
+**Honest read, not spun as a win**: the score is flat versus the 7/10 GI
+reference and versus the broken pre-fix 6/10 — this round of work made
+the feature mechanically correct and verifiably trustworthy end to end,
+it did not prove it raises the score. The judge's own text leaned
+slightly negative on it: "reads more like isolated practical glow than a
+fully staged horror lighting design." The judge's 4 scoring axes don't
+score practicals/emissive directly, so there's currently no judge-side
+pull toward using this lever beyond the new hard guardrail itself.
+
+**AI-engineering lesson worth keeping**: three bugs, same root shape,
+found in sequence, each only surfaced by actually exercising the real
+agent loop, not by reading or unit-testing the code in isolation — a
+collider-population mismatch in TWO separate call sites, and a
+stale-static-read bug that only became visible once a "self-report vs.
+verified diff" check was in place to catch a genuinely successful tool
+call looking like a no-op. The project's standing "never trust self-
+report, diff real state" principle caught its own measurement being
+wrong, not just the agent's.
+
+**Open for next session**: GI's actual visual contribution remains
+parked per Eran's explicit request, not solved — revisit after this
+emissive work settled. Whether emissive is worth the lever-slot it now
+occupies (forced every attempt a scene has candidates) given a flat
+score result is also unresolved — needs more cases/archetypes tested,
+not just horror on one scene, before concluding either way.

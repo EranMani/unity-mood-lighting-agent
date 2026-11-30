@@ -36,6 +36,7 @@ from unity_mood_lighting_agent.unity_bridge import set_fog as _set_fog
 from unity_mood_lighting_agent.unity_bridge import set_light_properties as _set_light_properties
 from unity_mood_lighting_agent.unity_bridge import set_object_transform as _set_object_transform
 from unity_mood_lighting_agent.unity_bridge import set_vignette as _set_vignette
+from unity_mood_lighting_agent.unity_bridge import get_emissive_properties, list_emissive_materials, set_emissive_properties as _set_emissive_properties
 
 MAX_LIGHTS = 10  # per README v0 guardrail plan: "total light count stays under a cap"
 # Bumped from 6 live with Eran: the sci-fi thriller mood test hit the cap
@@ -722,3 +723,82 @@ def reset_post_processing() -> None:
     _set_color_adjustments(post_exposure=0.0, contrast=0.0, saturation=0.0, color_filter=(1.0, 1.0, 1.0))
     _set_vignette(intensity=0.0, smoothness=0.4)
     _set_fog(enabled=False, color=(1.0, 1.0, 1.0), density=0.0, start_distance=0.0, end_distance=100.0)
+
+
+@function_tool
+def set_emissive_properties(
+    target: str,
+    color_r: float,
+    color_g: float,
+    color_b: float,
+    intensity: float = 1.0,
+    material_index: int = 0,
+) -> str:
+    """Tweak a PROP's own self-illuminating glow (e.g. an arcade screen,
+    a monitor, a neon sign) — this is NOT a light, it's that object's
+    material glowing on its own, visible even with every scene light off.
+    target is an instance_id from the SCENE EMISSIVE OBJECTS list in your
+    context (NOT any arbitrary object — only objects already detected
+    there have emission enabled at all; this tool can't turn emission on
+    for an object that doesn't already have it). material_index matches
+    that same list's material_index field (most objects only have one,
+    index 0).
+
+    CRITICAL, confirmed live on real scenes: many unrelated objects
+    (floor tiles, walls, furniture, a glowing screen) commonly share ONE
+    shared atlas material across the whole prop pack — this tool is
+    scoped via MaterialPropertyBlock to affect ONLY the one object/
+    material_index you target, every other object sharing that same
+    material is completely unaffected, you do not need to worry about
+    side effects on the rest of the scene.
+
+    color (r/g/b, each 0-1, give all three) is the glow's HUE/tint —
+    e.g. (0.2, 0.8, 0.9) for a cold cyan screen, (1.0, 0.15, 0.1) for an
+    alarm-red glow. intensity is a SEPARATE HDR multiplier on top of
+    that color (can exceed 1.0 — this is genuinely how bright it glows,
+    not a clamp): around 1.0-3.0 for a believable, modest glowing screen,
+    higher (4-8+) for a dramatic, attention-grabbing beacon in an
+    otherwise dark room. Before picking a target, cross-reference the
+    SCENE EMISSIVE OBJECTS list against your own camera screenshot — the
+    list alone can't tell you which object actually visibly glows when
+    many objects share one material (they'll all report the same base
+    color), look at what's actually lit up in the image."""
+    if not (0 <= color_r <= 1 and 0 <= color_g <= 1 and 0 <= color_b <= 1):
+        return f"Rejected: color_r/g/b must each be in [0, 1] (the hue/tint), got ({color_r}, {color_g}, {color_b}). Use intensity for brightness, not an out-of-range color channel."
+    # Sane ceiling, same reasoning as set_light_properties' intensity cap — a
+    # generous-but-real bound against an absurd/mistaken value, not a taste
+    # limiter. No real tested-evidence ceiling exists yet for this brand new
+    # tool (unlike light intensity's 30, calibrated against an observed real
+    # attempt) — revisit this number once a real case needs more headroom.
+    if not (0 < intensity <= 15):
+        return f"Rejected: intensity {intensity} is out of the sane range (0, 15]. Pick a smaller positive value."
+    if material_index < 0:
+        return f"Rejected: material_index {material_index} must be >= 0."
+
+    # 2026-11-30, Eran's call: FIX for a real bug found live — resolving
+    # against list_scene_transforms() (collider-bearing objects only) is
+    # wrong here, same root cause already fixed once in spatial_agent.py's
+    # cache healing. Confirmed live: an attempt that genuinely tried to
+    # use this tool on a real collider-less emissive candidate got a
+    # silent "Error: no object found" back and the agent never recovered
+    # from it. Resolve against list_emissive_materials()'s own population
+    # instead — the exact set this tool's target/material_index values are
+    # documented to come from in the first place.
+    emissive_candidates = list_emissive_materials()
+    current = next((m for m in emissive_candidates if m.instance_id == target), None)
+    if current is None:
+        current = next((m for m in emissive_candidates if m.name == target), None)
+    if current is None:
+        return (
+            f"Error: '{target}' is not in the SCENE EMISSIVE OBJECTS list (no renderer with that "
+            "instance_id or name has emission enabled). Pick a real instance_id from that list."
+        )
+
+    _set_emissive_properties(
+        target=current.instance_id,
+        color=(color_r, color_g, color_b),
+        intensity=intensity,
+        material_index=material_index,
+    )
+    result = get_emissive_properties(current.instance_id, material_index)
+    return f"Updated emission on '{current.name}' (material_index={material_index}): {result}"

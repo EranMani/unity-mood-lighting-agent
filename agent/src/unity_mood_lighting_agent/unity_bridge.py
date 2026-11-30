@@ -911,6 +911,151 @@ def set_light_properties(
         )
 
 
+class EmissiveMaterialInfo(BaseModel):
+    """One renderer (object) using a material with real-time emission
+    actually enabled (the `_EMISSION` keyword is on AND the shader has an
+    `_EmissionColor` property) — a candidate the lighting agent could
+    select to tweak via set_emissive_properties. 2026-11-30, Eran's call:
+    this scan is deliberately dumb/deterministic (no LLM reasoning, just a
+    direct material query), because 'does this shader keyword exist' is a
+    plain boolean, not a judgment call — same reasoning as every other
+    verified-not-trusted field in this project. Found live on the Cosmic
+    Retro Mesa scene: ALL 37 renderers share ONE atlas material
+    ('Cosmic_Retro_Mesa_Props_Free'), so material color alone can't tell
+    you which object visibly glows (they all report the same tint) — the
+    agent must cross-reference this list against what it actually SEES
+    glowing in its own camera screenshot, same pattern the spatial agent
+    already uses for anchor candidates."""
+
+    instance_id: str
+    name: str
+    material_index: int = Field(description="Which material slot on this renderer (sharedMaterials[i]) — pass as material_index to get/set_emissive_properties, a renderer can have more than one.")
+    material_name: str
+    emission_r: float
+    emission_g: float
+    emission_b: float
+
+
+_LIST_EMISSIVE_MATERIALS_SCRIPT = """
+var results = new System.Collections.Generic.List<object>();
+foreach (var r in UnityEngine.Object.FindObjectsByType<UnityEngine.Renderer>(UnityEngine.FindObjectsSortMode.None)) {
+    var mats = r.sharedMaterials;
+    for (int i = 0; i < mats.Length; i++) {
+        var m = mats[i];
+        if (m == null || !m.HasProperty("_EmissionColor")) continue;
+        if (m.IsKeywordEnabled("_EMISSION")) {
+            // 2026-11-30, Eran's call: FIX for a real bug found live — m.GetColor()
+            // reads the SHARED MATERIAL ASSET's own static color, completely blind to
+            // any per-renderer MaterialPropertyBlock override set_emissive_properties()
+            // applies. Confirmed live: a genuinely-executed, confirmed-mutating
+            // set_emissive_properties call produced ZERO diff in _snapshot_lever_state's
+            // before/after comparison, because both reads came from this same dead
+            // static query. Check the renderer's own PropertyBlock FIRST, exactly
+            // mirroring get_emissive_properties()'s per-object logic, just batched
+            // across every renderer in ONE eval call instead of N round trips.
+            var mpb = new UnityEngine.MaterialPropertyBlock();
+            r.GetPropertyBlock(mpb, i);
+            UnityEngine.Color c = mpb.HasColor("_EmissionColor") ? mpb.GetColor("_EmissionColor") : m.GetColor("_EmissionColor");
+            results.Add(new {
+                instance_id = r.gameObject.GetEntityId().GetRawData().ToString(),
+                name = r.gameObject.name,
+                material_index = i,
+                material_name = m.name,
+                emission_r = c.r, emission_g = c.g, emission_b = c.b
+            });
+        }
+    }
+}
+return results;
+""".strip()
+
+
+def list_emissive_materials() -> list[EmissiveMaterialInfo]:
+    """Deterministic scan of every Renderer in the scene for a material
+    with the _EMISSION keyword actually on. See EmissiveMaterialInfo's
+    docstring — this is a raw candidate pool, not a mood judgment; the
+    lighting agent still decides which (if any) are worth touching by
+    cross-referencing against its own camera screenshot."""
+    result = _run_unity_script(_LIST_EMISSIVE_MATERIALS_SCRIPT)
+    return [EmissiveMaterialInfo(**item) for item in json.loads(result.stdout)]
+
+
+class EmissiveProperties(BaseModel):
+    """Current effective emission color on one renderer's material slot —
+    the MaterialPropertyBlock override if one is set, otherwise the
+    underlying shared material's own value (so this always reports the
+    REAL rendered color, matching this project's verify-don't-trust
+    pattern, same as LightProperties.light_type)."""
+
+    emission_r: float
+    emission_g: float
+    emission_b: float
+    has_override: bool = Field(description="True if a MaterialPropertyBlock override is active on this renderer/slot (set via set_emissive_properties), False if this is just the shared material's own unmodified value.")
+
+
+def get_emissive_properties(target: str, material_index: int = 0) -> EmissiveProperties:
+    """Read a renderer's EFFECTIVE emission color by instance_id — the
+    live MaterialPropertyBlock override if set, else the shared
+    material's own color. material_index matches EmissiveMaterialInfo's
+    field from list_emissive_materials()."""
+    script = f"""
+    var go = UnityEngine.Resources.FindObjectsOfTypeAll<UnityEngine.GameObject>();
+    UnityEngine.Renderer target = null;
+    foreach (var g in go) {{
+        if (g.GetEntityId().GetRawData().ToString() == "{target}") {{
+            target = g.GetComponent<UnityEngine.Renderer>();
+            break;
+        }}
+    }}
+    if (target == null) throw new System.Exception("No renderer found on instance_id {target}");
+    var mpb = new UnityEngine.MaterialPropertyBlock();
+    target.GetPropertyBlock(mpb, {material_index});
+    bool hasOverride = mpb.HasColor("_EmissionColor");
+    UnityEngine.Color c = hasOverride ? mpb.GetColor("_EmissionColor") : target.sharedMaterials[{material_index}].GetColor("_EmissionColor");
+    return new {{ emission_r = c.r, emission_g = c.g, emission_b = c.b, has_override = hasOverride }};
+    """
+    result = _run_unity_script(script)
+    return EmissiveProperties(**json.loads(result.stdout))
+
+
+def set_emissive_properties(
+    target: str,
+    color: tuple[float, float, float],
+    intensity: float = 1.0,
+    material_index: int = 0,
+) -> None:
+    """Set a renderer's emission color via MaterialPropertyBlock — scoped
+    to ONLY this renderer, never touches the shared Material asset, so
+    other objects sharing the same material (common: an asset pack's
+    whole prop set on one shared atlas material, confirmed live on the
+    Cosmic Retro Mesa scene, all 37 renderers share one material) are
+    completely unaffected. color is (r, g, b) each 0-1 (the HUE/tint),
+    intensity is a separate HDR multiplier (can exceed 1.0 — Unity's
+    emission color is HDR, values above 1 produce a genuine brighter
+    glow, not a clamp) — same base-color/intensity split as
+    set_light_properties, kept consistent so the agent reasons about
+    both the same way. material_index matches
+    EmissiveMaterialInfo.material_index from list_emissive_materials()."""
+    r, g, b = color[0] * intensity, color[1] * intensity, color[2] * intensity
+    script = f"""
+    var go = UnityEngine.Resources.FindObjectsOfTypeAll<UnityEngine.GameObject>();
+    UnityEngine.Renderer target = null;
+    foreach (var g2 in go) {{
+        if (g2.GetEntityId().GetRawData().ToString() == "{target}") {{
+            target = g2.GetComponent<UnityEngine.Renderer>();
+            break;
+        }}
+    }}
+    if (target == null) throw new System.Exception("No renderer found on instance_id {target}");
+    var mpb = new UnityEngine.MaterialPropertyBlock();
+    target.GetPropertyBlock(mpb, {material_index});
+    mpb.SetColor("_EmissionColor", new UnityEngine.Color({r}f, {g}f, {b}f, 1f));
+    target.SetPropertyBlock(mpb, {material_index});
+    return new {{ ok = true }};
+    """
+    _run_unity_script(script)
+
+
 _VALID_LIGHT_TYPES = {"Spot", "Directional", "Point", "Rectangle", "Disc", "Pyramid", "Box", "Tube"}
 
 # Creates the GameObject + sets position via script eval (ONE call,
@@ -1953,6 +2098,14 @@ def capture_scene_baseline(scene_path: str | None = None) -> dict:
     data["vignette"] = vignette.model_dump()
     data["fog"] = fog.model_dump()
     data["ambient"] = get_ambient().model_dump()
+    # 2026-11-30, Eran's call: emission is a MaterialPropertyBlock override,
+    # which is NOT part of the serialized scene — nothing else in this
+    # file's restore path would ever reset it (a scene reload would, via
+    # open_scene(), but that only happens when switching scenes, not
+    # between cases on the same one). Capture it explicitly here so
+    # restore_scene_baseline can put it back, same closed loop as every
+    # other lever (lights/skybox/grading).
+    data["emissive"] = [m.model_dump() for m in list_emissive_materials()]
     _baseline_shot_path = capture_game_view().path
     data["baseline_brightness"] = measure_frame_brightness(_baseline_shot_path).model_dump()
     data["scene_palette"] = extract_scene_palette(_baseline_shot_path).model_dump()
@@ -2218,7 +2371,27 @@ def restore_scene_baseline(scene_path: str | None = None) -> dict:
     ambient = baseline.get("ambient", {"intensity": 1.0})  # old baselines predate this field
     set_ambient(intensity=ambient["intensity"])
 
-    return {"status": "restored", "scene_path": scene_path, "lights_restored": len(baseline["lights"]), "probes_restored": len(baseline["reflection_probes"])}
+    # Old baselines predate this field entirely (capture_scene_baseline was
+    # fixed once, not retroactively — pre-existing baselines just won't
+    # restore emissive, same graceful-skip pattern as every other
+    # predates-this-field check above).
+    emissive_restored = 0
+    for m in baseline.get("emissive", []):
+        set_emissive_properties(
+            target=m["instance_id"],
+            color=(m["emission_r"], m["emission_g"], m["emission_b"]),
+            intensity=1.0,
+            material_index=m["material_index"],
+        )
+        emissive_restored += 1
+
+    return {
+        "status": "restored",
+        "scene_path": scene_path,
+        "lights_restored": len(baseline["lights"]),
+        "probes_restored": len(baseline["reflection_probes"]),
+        "emissive_restored": emissive_restored,
+    }
 
 
 # --- Explicit save (decided live with Eran, 2026-11-20) -------------------

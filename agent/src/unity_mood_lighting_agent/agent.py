@@ -35,6 +35,7 @@ from unity_mood_lighting_agent.tools import (
     list_skyboxes,
     set_ambient,
     set_color_adjustments,
+    set_emissive_properties,
     set_fog,
     set_light_properties,
     set_object_transform,
@@ -105,6 +106,7 @@ class Lever(str, Enum):
     AMBIENT = "ambient"
     SKYBOX = "skybox"
     GLOBAL_GRADING = "global_grading"  # color_adjustments/vignette/fog together
+    EMISSIVE = "emissive"  # set_emissive_properties — a prop's own self-glow, not a Light
 
 
 class LeverUsage(BaseModel):
@@ -243,6 +245,21 @@ class CameraAwareness(BaseModel):
     )
 
 
+class EmissiveAdjustment(BaseModel):
+    """One PROP's self-illuminating material you tweaked via
+    set_emissive_properties this attempt — NOT a Light component, see
+    that tool's own docstring. 2026-11-30, Eran's call: same "make it
+    checkable, not just prose" pattern as light_role_assignments."""
+
+    instance_id: str = Field(description="The object's instance_id from the SCENE EMISSIVE OBJECTS list.")
+    material_index: int = Field(description="Matches the material_index you passed to set_emissive_properties.")
+    reasoning: str = Field(
+        description="Why this object, and why this color/intensity — e.g. 'the arcade screen is the only "
+        "still-powered thing in a dead room, a cold cyan glow at high intensity reads as an unsettling detail', "
+        "not just 'made it glow'."
+    )
+
+
 class LightingDecision(BaseModel):
     """Structured final output. Field order is generation order: commit
     to mood_breakdown, engage with last round's judge feedback, THEN
@@ -281,6 +298,12 @@ class LightingDecision(BaseModel):
         "falloff + skybox together) is the normal expected move, not an edge case. If a prior attempt's "
         "feedback said to try something different, this is where that actually has to show up as changed=True "
         "on a NEW lever, not just a reworded reason for skipping it again."
+    )
+    emissive_adjustments: list[EmissiveAdjustment] = Field(
+        default_factory=list,
+        description="EVERY object whose emission you touched this attempt via set_emissive_properties — empty "
+        "list is correct and expected if you didn't use any (not every mood needs this). Each entry makes your "
+        "choice checkable, same pattern as light_role_assignments.",
     )
 
 
@@ -711,7 +734,23 @@ agent = Agent(
         "light color/intensity when ambient mode is Skybox-driven (check "
         "get_scene_context) — a real lever even indoors.\n"
         "- GLOBAL_GRADING (set_color_adjustments/set_vignette/set_fog "
-        "together): scene-wide, stacks with every light change.\n\n"
+        "together): scene-wide, stacks with every light change.\n"
+        "- EMISSIVE (set_emissive_properties): a PROP's own self-glow "
+        "(a screen, a sign, a lamp), NOT a Light component — self-"
+        "illuminating material, visible even with every scene light "
+        "off. Check the SCENE EMISSIVE OBJECTS list below for real "
+        "candidates (only objects already detected there have emission "
+        "enabled at all — this can't turn emission on for an arbitrary "
+        "object). Cross-reference that list against what you actually "
+        "SEE glowing in your own camera screenshot before picking a "
+        "target: many unrelated objects commonly share one atlas "
+        "material and will all report the same base color in that "
+        "list, it alone can't tell you which one visibly glows. Good "
+        "range: intensity 1.0-3.0 for a believable modest glow, 4-8+ "
+        "for a dramatic attention-grabbing beacon in an otherwise dark "
+        "room — a strong, cheap horror detail (one lone still-powered "
+        "screen in a dead room) independent of every other lever "
+        "above, and independent of whatever GI is or isn't doing.\n\n"
         "TOOLS: shadow_type ('none'/'hard'/'soft') — create_light defaults "
         "to 'soft', but check existing lights' real shadow_type, some are "
         "'none'. Prefer create_light_near (anchors + pre-aims to an "
@@ -762,6 +801,7 @@ agent = Agent(
         set_ambient,
         list_skyboxes,
         set_skybox,
+        set_emissive_properties,
     ],
 )
 
