@@ -3458,3 +3458,84 @@ targets, now being actively avoided rather than stumbled into.
 Remaining judge feedback is pure fine-tuning (narrow range further,
 steepen the aim, ease off post_exposure slightly), not a structural
 complaint.
+
+## 2026-11-30 (same day, later): second horror research round, "contained ≠ weak" rewrite
+
+Despite the confirmed 8/10 PASS, Eran was unhappy with the actual
+creative result: "too dark, doesn't have enough contrast, no shadows,
+dramatic, nothing." Dispatched a second, larger research round (5
+subagents, each deep-diving ONE named, cited source: The Shining/John
+Alcott's ASC interview, Resident Evil 2 Remake/Capcom developer
+interviews, Hereditary/Pawel Pogorzelski, P.T./Silent Hills, The
+Conjuring/John R. Leonetti's ASC podcast). Deliberately different
+sources from the first research round (which covered Alien, The
+Exorcist, Se7en, Halloween, Dead Space, Silent Hill, Darkwood, Outlast,
+Amnesia) to get a fresh angle on the complaint.
+
+**The root cause, found independently by all 5 subagents**: the first
+HORROR archetype conflated "high contrast" with "low brightness".
+Every source says the opposite — horror's darkness comes from
+**crushing ambient/fill to near-zero while the KEY stays bright, hard,
+and near-full intensity**. Contrast is the RATIO between a few hot
+sources and true black, not a uniform dim wash. Our instructions had
+drifted the KEY itself toward weak/timid ("contained" was being read
+as "dim" by the model), which is exactly backwards.
+
+Rewrote the HORROR archetype bullet in `agent.py` around:
+- **"CONTAINED DOES NOT MEAN WEAK"** — small range/coverage and strong
+  intensity are not in tension; every cited source keeps its key
+  near-full brightness and only shrinks how much of the room it
+  reaches, never how hot it burns where it lands.
+- **Hard shadow edge's actual purpose restated** — not just aesthetic
+  harshness, it gives the eye a legible boundary between seen/unseen
+  to track, that boundary IS the tension.
+- **Explicit key:fill/ambient ratio** (8:1 to 16:1+, ASC-documented
+  craft number) replacing a vague "near-absent".
+- **Color**, first pass (wrong, reverted same session): tried
+  "universal warm key against cool/near-black ambient" since every
+  cited source does exactly that. Ran the eval, color_story_execution
+  dropped to 4/10 — the specific case was `"retro sci-fi arcade lounge
+  horror"`, explicitly a cold/clinical dread flavor, and a universal
+  warm key fought its own brief (judge: "the key is reading warm
+  amber; for this mood, a colder hue would better support the ominous
+  horror brief"). All 5 cited sources happen to be domestic-gone-wrong
+  horror (haunted house, possession), so "warm key" is that subgenre's
+  convention, not horror's universal convention.
+- **Color, corrected**: default to warm-key-against-cool-void for
+  domestic/organic dread (the default), but let the mood's own wording
+  (sci-fi/clinical/cosmic/alien/body-horror) flip the key itself to
+  cold/sickly instead, motivated by an in-world cold source (monitor
+  glow, alarm light, sickly fluorescent). Either direction, the real
+  rule is: never desaturate the key itself chasing a "moodier" look,
+  that's what was making the whole frame flat regardless of
+  temperature.
+
+**Verified live, same case (`"retro sci-fi arcade lounge horror"`),
+two runs**:
+- Run 1 (warm-key-universal, before the color fix): PASS 6/10
+  (`contrast=7, color=4, shadow_structure=8, key_dominance=6`). Shadow
+  structure hit its best score of the whole project (8) confirming the
+  "contained ≠ weak" fix works, color tanked exactly as predicted above.
+- Run 2 (after the color-nuance fix): PASS 6/10 (`contrast=6, color=7,
+  shadow_structure=5, key_dominance=5`). Color fixed as intended (4 →
+  7, agent correctly read "sci-fi" and ran a warm key against a cold
+  rim/ambient rather than forcing warm-everywhere). But shadow_structure
+  and key_dominance both dropped this run — judge's complaint was "the
+  key pool is too localized... does not strongly shape the nearby
+  space... reads as a weak practical glow", i.e. the SAME
+  contained-vs-forceful tension flagged as an open question in the
+  prior session's entry, now reproduced on a second, different scene.
+  With only n=2 runs on this case it isn't yet clear whether this is
+  real attempt-to-attempt stochasticity or a genuine recurring
+  tension between the 25%-diagonal range ceiling and the judge wanting
+  the pool to read as more dominant/room-shaping than a true contained
+  pool can.
+
+**Open going into next session**: the color fix is confirmed working
+and should hold. The contained-pool-reads-as-weak complaint recurred on
+a second, different scene (first seen in the `proc_a1b79c503236`/
+`proc_4ef8590bce08` era, still unresolved) — worth a targeted
+investigation (more repeated runs on the same case to separate noise
+from signal, and/or revisiting whether the range ceiling needs to flex
+per-scene-diagonal rather than a flat 25%) before chasing any other
+lever.
