@@ -154,6 +154,24 @@ def _apply_transform_with_guardrail(
             "no longer point toward any geometry from the new spot."
         )
 
+    # 2026-11-30, Eran's call (found live): check_rotation_aims_at_geometry only ever verified
+    # DIRECTION (does this rotation point at the right thing), never REACH (does the light's own
+    # range actually cover that distance). A spot aimed perfectly at the table from the ceiling,
+    # 11+ units away, with range=3.2, passes the aim check above and produces zero real
+    # illumination at the target — "aimed correctly" and "actually lights it" are different claims.
+    # Directional lights have no range concept (parallel rays, distance-independent) and are
+    # exempt entirely, per get_light_properties' own documented range contract (Point/Spot only).
+    if current.is_light:
+        light_props = get_light_properties(target)
+        if light_props.range is not None and light_props.range < check.distance:
+            return (
+                f"Rejected: {target} aims correctly at '{check.hit_name}', but its range="
+                f"{light_props.range} doesn't reach it — the real distance is {check.distance:.1f}. "
+                f"A correctly-aimed light with insufficient range has zero real illumination at the "
+                f"target, no matter how precise the aim is. Increase range to at least "
+                f"{check.distance:.1f} (set_light_properties) or move the light closer, then retry."
+            )
+
     _set_object_transform(target=target, position=position, rotation=rotation)
     return f"Moved/rotated {target}: position={position}, rotation={rotation}"
 
@@ -288,6 +306,27 @@ def set_light_properties(
         return f"Rejected: shadow_type must be 'none', 'hard', or 'soft', got {shadow_type!r}."
     if shadow_strength is not None and not (0 <= shadow_strength <= 1):
         return f"Rejected: shadow_strength {shadow_strength} must be in [0, 1]."
+
+    # 2026-11-30, Eran's call: the reverse case of the aim-time reach check in
+    # _apply_transform_with_guardrail — the agent aims first (fine, reaches its target), then LATER
+    # shrinks range below what that same aim needs. No persistently-stored "intended target" to
+    # check against, so re-derive it: re-run the SAME raycast against this light's CURRENT (already
+    # set) position/rotation to see what it's pointed at right now, then compare the NEW range
+    # being written against that real distance. Only checks when the light currently hits
+    # something real — a freshly-created light pointing at nothing is a different, already-covered
+    # failure mode (create_light's own "points at nothing" warning).
+    if range is not None:
+        current_aim_check = check_rotation_aims_at_geometry(
+            (current.pos_x, current.pos_y, current.pos_z), (current.rot_x, current.rot_y, current.rot_z), self_id=target,
+        )
+        if current_aim_check.hit and range < current_aim_check.distance:
+            return (
+                f"Rejected: range={range} would leave this light's current aim (pointing at "
+                f"'{current_aim_check.hit_name}', {current_aim_check.distance:.1f} units away) "
+                f"unreachable — a shorter range than the distance to what it's aimed at produces zero "
+                f"real illumination there. Set range to at least {current_aim_check.distance:.1f}, or "
+                "re-aim it closer (aim_light_at) first, before shrinking range this much."
+            )
 
     _set_light_properties(
         target=target,

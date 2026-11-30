@@ -3367,3 +3367,94 @@ verification (never trust `lever_accounting`'s self-report, always diff
 real scene state) — this is the same principle applied one layer
 earlier, to ACTION itself, not just to verifying what was claimed
 afterward.
+
+## 2026-11-30 (same day, later): light_type guidance + a real aim-vs-reach guardrail
+
+**Why this started.** Eran looked at a real horror result and found a
+different, concrete failure: the key light existed, was correctly aimed
+(geometrically pointing at the table), but never actually lit it — it
+was a Spot light mounted near the ceiling with a range too short to
+reach down to the table. He also asked a direct, good question: do we
+tell the agent what Unity light TYPE (Spot/Point/Directional) to use
+per role, key/fill/rim? Checked: no, `create_light`'s `light_type`
+parameter (defaults `"Point"`) was never mentioned anywhere in the
+instructions — the model had been picking types with zero steer. He
+attached a screenshot of his own manually-placed lights (warm key +
+cool teal rim/fill, both actually reaching real geometry) as a visual
+reference for what "working" looks like.
+
+**Confirmed a real, deeper gap while checking his question**: the aim
+guardrail (`check_rotation_aims_at_geometry`, used by `aim_light_at`)
+only ever verified DIRECTION — does this rotation point at the right
+object — never REACH — does the light's own `range` actually cover that
+distance. A Spot light can pass the aim check perfectly (raycast
+confirms it points at the table) while still producing zero real
+illumination there, because `range` is Point/Spot-only in Unity
+(documented in our own `LightProperties.range` field) and nothing ever
+compared it against the real distance to the aimed-at point. "Aimed
+correctly" and "actually lights it" are different claims, and only the
+first was ever checked.
+
+**Light-type guidance, archetype-aware, not a flat global rule**
+(`agent.py`): confirmed Directional lights have NO range concept at all
+(parallel rays, distance-independent) — structurally this makes them
+WRONG for HORROR's contained-pool archetype (can't be contained, no
+range to limit) but genuinely BETTER for broad room-filling keys
+(NATURALISTIC's own archetype text already said "one directional
+sun-like source" in prose, with nothing ever mapping that into an
+actual `light_type="Directional"` tool call — a second confirmed gap,
+fixed in the same pass) and for RESTRAINED/THREAT keys wanting
+guaranteed full-room reach, since a Directional key can never suffer
+the "aimed right but too far away" failure at all, having no reach
+limit to miscalculate. Added: KEY = Spot/Point for contained moods,
+Directional for broad/naturalistic moods; FILL = Point (no aiming risk,
+matches fill's non-directional job); RIM = Spot (needs directional
+precision to trace one edge). Also folded in a qualitative note from
+Eran's reference image: vary TYPE and color temperature across roles
+(warm key, cool rim from a different direction), not just intensity —
+that contrast is what read as genuinely lit rather than "one light type
+repeated 3 times."
+
+**The real fix — a hard rejection, reusing a mechanism that already
+existed, not inventing a new one** (`tools.py`): `check_rotation_aims_at_geometry`
+already computed and returned the real raycast `distance` to whatever
+it hit; nobody had ever compared it against the light's own `range`.
+Added the comparison at two integration points, to cover both call
+orders:
+1. **Aim-time**, inside `_apply_transform_with_guardrail` (shared by
+   `aim_light_at` and `set_object_transform`): right after confirming
+   the aim hits the correct target, if the target is a light, fetch its
+   real `range` and reject if it's smaller than the confirmed hit
+   distance. Directional lights (`range=None`) are exempt entirely.
+2. **Range-set-time**, inside `set_light_properties`, for the reverse
+   case — aim first, then later shrink `range` below what that same aim
+   needs. No persistently-stored "intended target" to check against, so
+   re-derived it: re-run the exact same raycast against the light's
+   CURRENT (already-set) position/rotation to see what it's pointed at
+   right now, compare the NEW range being written against that real
+   distance.
+
+Noted one deliberate interaction, not a conflict: for HORROR, this new
+check effectively forces the agent to place its key CLOSE to its
+target, since HORROR's own range ceiling caps range small. That's not
+a collision between the two guardrails, it's the correct combined
+constraint, a genuinely small, contained pool structurally requires
+being near what it illuminates, you can't have a tiny-range light
+usefully illuminate something far away. Checked this reasoning against
+the other archetypes' guardrails too (per the
+`agentic-guardrail-engineering` skill's own rule) before committing to
+it — no other guardrail assumes a light can be both small-range AND
+far from its target, so no hidden collision.
+
+**Verified live**: PASS 7/10 (`contrast_execution=7,
+color_story_execution=8, shadow_structure=7, key_light_dominance=7`),
+2 of 3 attempts, no placeholder-id attempts, no rim issues (agent went
+key-only this run). The new reach-rejection never had to fire, but it
+visibly worked *proactively* — the agent's own attempt-2 reasoning said,
+unprompted: "I moved the key closer to the room centerline so the
+tighter range could still land on the intended table zone instead of
+missing entirely", exactly the failure mode the new guidance/guardrail
+targets, now being actively avoided rather than stumbled into.
+Remaining judge feedback is pure fine-tuning (narrow range further,
+steepen the aim, ease off post_exposure slightly), not a structural
+complaint.
