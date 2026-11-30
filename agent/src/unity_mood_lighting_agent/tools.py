@@ -268,8 +268,16 @@ def set_light_properties(
     # an intentional "turn the light off" — there's no tool for removing a
     # light, so a 0/negative intensity would just silently blind the scene
     # with no visual feedback explaining why.
-    if intensity is not None and not (0 < intensity <= 20):
-        return f"Rejected: intensity {intensity} is out of the sane range (0, 20]. Pick a smaller positive value."
+    #
+    # 2026-11-29, Eran's call: recalibrated 20 -> 30 with real evidence, not
+    # just "let the agent have more room" — a passing horror attempt had its
+    # key pinned at intensity=18 (90% of the OLD ceiling) and its real pixel
+    # stats still showed p90=19/255, p99=42/255, max=176/255 across the
+    # whole frame — nothing was clipping, the judge independently said the
+    # key "needs more punch", and the agent had nowhere left to go. This is
+    # a unit-sanity ceiling tracking real headroom, not a taste limiter.
+    if intensity is not None and not (0 < intensity <= 30):
+        return f"Rejected: intensity {intensity} is out of the sane range (0, 30]. Pick a smaller positive value."
     if bounce_intensity is not None and not (0 <= bounce_intensity <= 5):
         return f"Rejected: bounce_intensity {bounce_intensity} is out of the sane range [0, 5]."
     if range is not None and range <= 0:

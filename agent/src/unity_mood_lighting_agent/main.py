@@ -45,7 +45,7 @@ from pathlib import Path
 from agents import Runner, trace
 from dotenv import load_dotenv
 
-from unity_mood_lighting_agent.agent import LightingDecision, Lever, LightRole, agent, get_scene_context
+from unity_mood_lighting_agent.agent import LightingDecision, Lever, LightRole, StrategyArchetype, agent, get_scene_context
 from unity_mood_lighting_agent.judge import judge_mood_match
 from unity_mood_lighting_agent.spatial_agent import (
     ensure_spatial_breakdown,
@@ -134,6 +134,21 @@ KEY_LIGHT_P90_LIFT_FLOOR = 0.15
 # real diagonal (get_scene_bounds) -- a KEY that only reaches a fraction
 # of the room this small is lighting its own local radius, not the room.
 RANGE_DIAGONAL_FRACTION_FLOOR = 0.25
+
+# 2026-11-29, Eran's call: HORROR gets the OPPOSITE rule from every other archetype, confirmed via
+# 3 independent research passes (real cited sources: ASC interviews, Dead Space's own GDC talks,
+# Darkwood/Outlast postmortems) that horror's correct key is a SMALL, contained pool (5-15% of the
+# room diagonal), not a room-shaping one. Before this, the single shared RANGE_DIAGONAL_FRACTION_FLOOR
+# (a floor requiring >=25%) was actively REJECTING the structurally correct horror behavior and
+# forcing the model toward a broad key it never actually wanted — this ceiling replaces that floor
+# for horror specifically. Set a bit above the research's own upper bound (15%) for guardrail slack,
+# not as a style target.
+HORROR_RANGE_DIAGONAL_FRACTION_CEILING = 0.25
+# 2026-11-29, Eran's call: bumped 0.20 -> 0.25 after a passing attempt landed its key range
+# EXACTLY at the old 0.20 ceiling (zero headroom left) and the judge's own "slightly widen, don't
+# turn into full-room fill" feedback had nowhere to go. Still a deliberately small fraction, still
+# clearly distinct from RESTRAINED/THREAT's 0.25+ FLOOR — this isn't a reversion to the broad-key
+# behavior this guardrail exists to block, it's giving the judge's bounded nudge somewhere to land.
 
 
 def _snapshot_lever_state() -> dict:
@@ -398,8 +413,7 @@ def _serialize_decision(
         f"levers changed: {sorted(attempt_levers)}\n"
         f"lights created: {sorted(created_lights)}\n"
         f"lights deleted: {sorted(deleted_lights)}\n\n"
-        f"Real light state after this attempt (not your claim — ground truth):\n{state_json}\n\n"
-        f"Changes summary: {decision.changes_summary}"
+        f"Real light state after this attempt (not your claim — ground truth):\n{state_json}"
     )
 
 
@@ -559,6 +573,14 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
     feedback = ""  # guardrail/judge message from THIS iteration, turned into a history turn before the next loop pass
     attempt_history: list[dict] = []  # REAL conversation turns (role/content), not a flattened string recap — alternates assistant (own decision) / user (feedback)
     scores_this_run: list[int] = []  # real judge scores only, for the stall-detection nudge below — guardrail-only rejections never reach the judge so don't count here
+    # 2026-11-29, Eran's call (found live, first horror run after the archetype split): the
+    # position/rotation hard-requirement below fired on an attempt that correctly, minimally did
+    # EXACTLY what the prior attempt's range guardrail asked for (narrow falloff_range, nothing
+    # else) — punishing the agent for following specific guardrail feedback precisely. Waives the
+    # position/rotation requirement for exactly ONE following attempt when the previous attempt was
+    # rejected specifically for a range problem (either the floor or HORROR's new ceiling) AND this
+    # attempt's only real verified change is that same falloff_range lever.
+    range_only_fix_expected = False
 
     with trace(
         workflow_name="mood_lighting_agent",
@@ -588,12 +610,16 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     "how far to push up from too-dim, which is the failure pattern seen repeatedly "
                     "when attempts started conservative and either stayed timid or overcorrected into "
                     "near-black much later. This does not apply to soft/diffuse moods where a gentle "
-                    "intensity genuinely is the right choice.\n\n"
+                    "intensity genuinely is the right choice. HORROR (2026-11-29, corrected — an "
+                    "earlier version of this note wrongly exempted horror as 'moderate, not maximal'; "
+                    "real pixel evidence showed that was backwards) is NOT exempt from this — push "
+                    "the key hard here too, a small contained pool needs real punch where it lands, "
+                    "not a discount.\n\n"
                     "CONCRETE NUMBER, not a vague 'bigger' (2026-11-29, a real failure caught live: "
                     "the agent picked key intensity 0.9 against a scene whose existing lights sit "
                     "mostly at 0.1-0.5 — barely above baseline, nowhere near 'exaggerated', and the "
                     "key never read as dominant across 3 attempts as a direct result). For "
-                    "RESTRAINED/THREAT moods (horror, noir, thriller) specifically: your key's "
+                    "RESTRAINED/THREAT and HORROR moods specifically: your key's "
                     "intensity should start at AT LEAST 3-5x the brightest EXISTING light currently "
                     "in the scene (check the real values in the scene context above), not a modest "
                     "bump from whatever that light already was."
@@ -656,8 +682,8 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 f"[attempt {attempt}/{MAX_ATTEMPTS}] agent archetype="
                 f"{decision.mood_breakdown.strategy_archetype.value} "
                 f"genre={decision.mood_breakdown.genre} "
-                f"target_contrast={decision.mood_breakdown.target_contrast.value} "
-                f"changes={decision.changes_summary}"
+                f"requires_high_contrast={decision.mood_breakdown.requires_high_contrast} "
+                f"reasoning={decision.reasoning[:120]!r}"
             )
             for assignment in decision.light_role_assignments:
                 print(f"  [role] {assignment.instance_id}: {assignment.role.value} — {assignment.reasoning}")
@@ -744,20 +770,20 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     "real=n/a (no FILL light tagged this attempt)"
                 )
 
-            # Matching diagnostic for the new target_shadow_strength field
-            # (2026-11-28) — same observe-before-enforcing caution as the
-            # ratio diagnostic above. Compares the KEY light's real
-            # shadow_strength against what the agent committed to.
-            key_shadow_strengths = [
-                s["shadow_strength"] for s in real_light_state
+            # Matching diagnostic for the relocated per-KEY-light
+            # shadow_strength field (2026-11-28, moved onto
+            # LightRoleAssignment 2026-11-29) — same observe-before-
+            # enforcing caution as the ratio diagnostic above. Compares
+            # each KEY light's committed target against its real value.
+            key_shadow_pairs = [
+                (a.shadow_strength, s["shadow_strength"])
+                for s in real_light_state
                 for a in decision.light_role_assignments
-                if a.instance_id == s["instance_id"] and a.role == LightRole.KEY and s.get("shadow_strength") is not None
+                if a.instance_id == s["instance_id"] and a.role == LightRole.KEY
+                and a.shadow_strength is not None and s.get("shadow_strength") is not None
             ]
-            if key_shadow_strengths:
-                print(
-                    f"  [shadow] target_shadow_strength={decision.mood_breakdown.target_shadow_strength:.2f} "
-                    f"real_key_shadow_strength={max(key_shadow_strengths):.2f}"
-                )
+            for target, real in key_shadow_pairs:
+                print(f"  [shadow] target_shadow_strength={target:.2f} real_key_shadow_strength={real:.2f}")
 
             # Deterministic lever-usage diff, same scene-reads as above —
             # independent of decision.lever_accounting's self-report.
@@ -855,7 +881,18 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # 5-attempt diagnostic that found the agent never once
             # touched position/rotation on its own, no matter how many
             # times prose told it to try something different.
-            if "position" not in attempt_levers and "rotation" not in attempt_levers:
+            #
+            # 2026-11-29, Eran's call: exempt exactly ONE attempt when it's
+            # the direct, correct, minimal response to a range-only
+            # guardrail rejection from the attempt before it (see
+            # range_only_fix_expected above) — e.g. HORROR's new range
+            # ceiling genuinely only asks for a smaller range, not a move.
+            # Found live: a correct attempt-3 that narrowed falloff_range
+            # exactly as told got wrongly bounced here before ever reaching
+            # this exemption.
+            this_attempt_is_range_only_fix = range_only_fix_expected and "falloff_range" in attempt_levers
+            range_only_fix_expected = False  # one-shot: never carries past this check
+            if "position" not in attempt_levers and "rotation" not in attempt_levers and not this_attempt_is_range_only_fix:
                 print(
                     f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} changed no light's position or "
                     "rotation — rejected before judge call"
@@ -928,11 +965,11 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # a frame that's visible (not near-black) but still flat/
             # uniform, no real brightness spread between a lit zone and a
             # dark zone. Only meaningful for moods that actually call for
-            # high contrast — gated on the agent's own target_contrast,
+            # high contrast — gated on the agent's own requires_high_contrast,
             # never applied to soft_ambient/low-contrast moods where flat
             # IS the correct result. Calibrated against real reference
             # images, see check_frame_contrast()'s docstring.
-            if decision.mood_breakdown.target_contrast.value == "high":
+            if decision.mood_breakdown.requires_high_contrast:
                 contrast = check_frame_contrast(post_attempt_capture.path)
                 if not contrast.has_real_contrast:
                     spread_ok = contrast.spread >= CONTRAST_SPREAD_FLOOR
@@ -995,43 +1032,53 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 # above already passed (has_real_contrast was True);
                 # if it failed, that guardrail already rejected/fed
                 # back and we never reach here.
-                baseline_brightness = get_baseline_brightness()
-                if baseline_brightness is not None:
-                    required_p90 = baseline_brightness.p90 * KEY_LIGHT_P90_LIFT_FLOOR
-                    if contrast.p90 < required_p90:
-                        print(
-                            f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} key light never exceeded "
-                            f"baseline brightness (p90={contrast.p90} < required {required_p90:.1f}, "
-                            f"baseline_p90={baseline_brightness.p90}) — skipping judge call"
-                        )
-                        feedback = (
-                            f"Your last change has real spread/darkness (p10={contrast.p10}, "
-                            f"spread={contrast.spread}), but its BRIGHT zone (p90={contrast.p90}/255) "
-                            f"never actually got brighter than this scene's own UNTOUCHED baseline "
-                            f"(p90={baseline_brightness.p90}/255, {required_p90:.1f} required). A key light "
-                            "that's supposedly 'dominant' but dimmer than the room's own unlit highlight "
-                            "reads as 'the scene got dimmed', not 'a dramatic light was added' — this is "
-                            "the exact failure a judge will call underexposed/flat. Push your key light's "
-                            "intensity and/or narrow its range further so it genuinely outshines the "
-                            "baseline in its own pool, and check whether global grading (post_exposure/"
-                            "contrast/vignette) is eating the gain the light created."
-                        )
-                        attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
-                        if attempt == MAX_ATTEMPTS:
-                            _log_guardrail_rejection(
-                                task, attempt, "key_light_p90_lift",
-                                {"p90": contrast.p90, "baseline_p90": baseline_brightness.p90, "required_p90": required_p90},
-                                case_name, run_started_at,
+                #
+                # 2026-11-29, Eran's call: SKIPPED for HORROR specifically.
+                # A correctly tiny, contained horror key (5-15% of room
+                # diagonal, by design) covers too small a fraction of the
+                # frame to reliably move a whole-frame p90 statistic, the
+                # same documented blind spot that already bit noir's
+                # genuinely-good localized key historically. Requiring
+                # this here would reject the exact structure horror's own
+                # research-backed archetype asks for.
+                if decision.mood_breakdown.strategy_archetype != StrategyArchetype.HORROR:
+                    baseline_brightness = get_baseline_brightness()
+                    if baseline_brightness is not None:
+                        required_p90 = baseline_brightness.p90 * KEY_LIGHT_P90_LIFT_FLOOR
+                        if contrast.p90 < required_p90:
+                            print(
+                                f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} key light never exceeded "
+                                f"baseline brightness (p90={contrast.p90} < required {required_p90:.1f}, "
+                                f"baseline_p90={baseline_brightness.p90}) — skipping judge call"
                             )
-                            shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
-                            shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
-                            print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
-                            return (
-                                f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
-                                f"key light never exceeded baseline brightness (p90={contrast.p90}, "
-                                f"needed {required_p90:.1f})."
+                            feedback = (
+                                f"Your last change has real spread/darkness (p10={contrast.p10}, "
+                                f"spread={contrast.spread}), but its BRIGHT zone (p90={contrast.p90}/255) "
+                                f"never actually got brighter than this scene's own UNTOUCHED baseline "
+                                f"(p90={baseline_brightness.p90}/255, {required_p90:.1f} required). A key light "
+                                "that's supposedly 'dominant' but dimmer than the room's own unlit highlight "
+                                "reads as 'the scene got dimmed', not 'a dramatic light was added' — this is "
+                                "the exact failure a judge will call underexposed/flat. Push your key light's "
+                                "intensity and/or narrow its range further so it genuinely outshines the "
+                                "baseline in its own pool, and check whether global grading (post_exposure/"
+                                "contrast/vignette) is eating the gain the light created."
                             )
-                        continue  # skip the judge entirely, retry without burning that call
+                            attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                            if attempt == MAX_ATTEMPTS:
+                                _log_guardrail_rejection(
+                                    task, attempt, "key_light_p90_lift",
+                                    {"p90": contrast.p90, "baseline_p90": baseline_brightness.p90, "required_p90": required_p90},
+                                    case_name, run_started_at,
+                                )
+                                shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                                shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                                print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                                return (
+                                    f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                                    f"key light never exceeded baseline brightness (p90={contrast.p90}, "
+                                    f"needed {required_p90:.1f})."
+                                )
+                            continue  # skip the judge entirely, retry without burning that call
 
                 # Fourth deterministic guardrail (2026-11-26): the claimed
                 # KEY light's real range vs. the ROOM's real diagonal.
@@ -1054,50 +1101,106 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         required_diagonal = view_bounds.diagonal
                     else:
                         required_diagonal = get_scene_bounds().diagonal
-                    required_range = required_diagonal * RANGE_DIAGONAL_FRACTION_FLOOR
-                    undersized = [
-                        (a.instance_id, real_range)
-                        for a in key_assignments
-                        if (real_range := get_light_properties(a.instance_id).range) is not None
-                        and real_range < required_range
-                    ]
-                    if undersized:
-                        bounds_label = "room (camera view)" if view_bounds is not None else "scene (whole-scene fallback)"
-                        print(
-                            f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} KEY light range too small "
-                            f"for the room ({undersized}, need >= {required_range:.1f} = "
-                            f"{RANGE_DIAGONAL_FRACTION_FLOOR * 100:.0f}% of {bounds_label} diagonal {required_diagonal:.1f}) "
-                            "— skipping judge call"
-                        )
-                        feedback = (
-                            f"Your claimed KEY light(s) {[u[0] for u in undersized]} have range(s) "
-                            f"{[u[1] for u in undersized]}, but the room's diagonal is "
-                            f"{required_diagonal:.1f} — a KEY light's range needs to be at least "
-                            f"{required_range:.1f} ({RANGE_DIAGONAL_FRACTION_FLOOR * 100:.0f}% of the "
-                            "diagonal) to actually reach a meaningful portion of the room's floor/"
-                            "walls. At its current range, this light only lights its own small local "
-                            "radius — exactly the 'bright dot in the dark' failure, not a real "
-                            "shadow-shaping key, no matter how high its intensity is. Widen the range "
-                            "(or reposition it so a wider range still fits the mood) rather than only "
-                            "raising intensity."
-                        )
-                        attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
-                        if attempt == MAX_ATTEMPTS:
-                            _log_guardrail_rejection(
-                                task, attempt, "key_light_range_too_small",
-                                {"undersized": undersized, "required_range": required_range, "diagonal": required_diagonal,
-                                 "scope": "camera_view" if view_bounds is not None else "whole_scene_fallback"},
-                                case_name, run_started_at,
+                    bounds_label = "room (camera view)" if view_bounds is not None else "scene (whole-scene fallback)"
+
+                    if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
+                        # 2026-11-29, Eran's call: HORROR gets a CEILING here, not a floor — real
+                        # cited research (ASC interviews, Dead Space GDC talks, Darkwood/Outlast
+                        # postmortems) converged on horror's key needing to stay a SMALL, contained
+                        # pool (5-15% of the room diagonal), the opposite of every other high-contrast
+                        # archetype. A light here that's too BIG is the failure mode, not too small.
+                        ceiling_range = required_diagonal * HORROR_RANGE_DIAGONAL_FRACTION_CEILING
+                        # 2026-11-29, Eran's call (found live): float32 round-trip through Unity gave
+                        # range=3.200000047683716 against ceiling_range=3.2 exactly — a genuine boundary
+                        # hit got rejected on a float-precision artifact, not a real oversized light. 1%
+                        # relative tolerance absorbs this without meaningfully loosening the guardrail.
+                        oversized = [
+                            (a.instance_id, real_range)
+                            for a in key_assignments
+                            if (real_range := get_light_properties(a.instance_id).range) is not None
+                            and real_range > ceiling_range * 1.01
+                        ]
+                        if oversized:
+                            print(
+                                f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR KEY light range too "
+                                f"large for a contained pool ({oversized}, need <= {ceiling_range:.1f} = "
+                                f"{HORROR_RANGE_DIAGONAL_FRACTION_CEILING * 100:.0f}% of {bounds_label} "
+                                f"diagonal {required_diagonal:.1f}) — skipping judge call"
                             )
-                            shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
-                            shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
-                            print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
-                            return (
-                                f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
-                                f"KEY light range too small for the room ({undersized}, needed >= "
-                                f"{required_range:.1f})."
+                            feedback = (
+                                f"Your claimed KEY light(s) {[u[0] for u in oversized]} have range(s) "
+                                f"{[u[1] for u in oversized]}, but horror's key must stay a SMALL, contained "
+                                f"pool, at most {ceiling_range:.1f} ({HORROR_RANGE_DIAGONAL_FRACTION_CEILING * 100:.0f}% "
+                                f"of the room diagonal {required_diagonal:.1f}), not a room-shaping light. This "
+                                "is the opposite rule from other high-contrast moods — real horror lighting "
+                                "(Alien, Dead Space, Silent Hill) uses a small isolated pool surrounded by "
+                                "genuine blackness, not a broad falloff gradient across the floor/walls. "
+                                "Narrow the range, let fog/vignette/near-zero ambient carry the rest of the room."
                             )
-                        continue  # skip the judge entirely, retry without burning that call
+                            attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                            if attempt == MAX_ATTEMPTS:
+                                _log_guardrail_rejection(
+                                    task, attempt, "horror_key_range_too_large",
+                                    {"oversized": oversized, "ceiling_range": ceiling_range, "diagonal": required_diagonal,
+                                     "scope": "camera_view" if view_bounds is not None else "whole_scene_fallback"},
+                                    case_name, run_started_at,
+                                )
+                                shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                                shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                                print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                                return (
+                                    f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                                    f"HORROR KEY light range too large for a contained pool ({oversized}, needed <= "
+                                    f"{ceiling_range:.1f})."
+                                )
+                            range_only_fix_expected = True
+                            continue  # skip the judge entirely, retry without burning that call
+
+                    else:
+                        required_range = required_diagonal * RANGE_DIAGONAL_FRACTION_FLOOR
+                        undersized = [
+                            (a.instance_id, real_range)
+                            for a in key_assignments
+                            if (real_range := get_light_properties(a.instance_id).range) is not None
+                            and real_range < required_range * 0.99
+                        ]
+                        if undersized:
+                            print(
+                                f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} KEY light range too small "
+                                f"for the room ({undersized}, need >= {required_range:.1f} = "
+                                f"{RANGE_DIAGONAL_FRACTION_FLOOR * 100:.0f}% of {bounds_label} diagonal {required_diagonal:.1f}) "
+                                "— skipping judge call"
+                            )
+                            feedback = (
+                                f"Your claimed KEY light(s) {[u[0] for u in undersized]} have range(s) "
+                                f"{[u[1] for u in undersized]}, but the room's diagonal is "
+                                f"{required_diagonal:.1f} — a KEY light's range needs to be at least "
+                                f"{required_range:.1f} ({RANGE_DIAGONAL_FRACTION_FLOOR * 100:.0f}% of the "
+                                "diagonal) to actually reach a meaningful portion of the room's floor/"
+                                "walls. At its current range, this light only lights its own small local "
+                                "radius — exactly the 'bright dot in the dark' failure, not a real "
+                                "shadow-shaping key, no matter how high its intensity is. Widen the range "
+                                "(or reposition it so a wider range still fits the mood) rather than only "
+                                "raising intensity."
+                            )
+                            attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                            if attempt == MAX_ATTEMPTS:
+                                _log_guardrail_rejection(
+                                    task, attempt, "key_light_range_too_small",
+                                    {"undersized": undersized, "required_range": required_range, "diagonal": required_diagonal,
+                                     "scope": "camera_view" if view_bounds is not None else "whole_scene_fallback"},
+                                    case_name, run_started_at,
+                                )
+                                shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
+                                shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
+                                print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
+                                return (
+                                    f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                                    f"KEY light range too small for the room ({undersized}, needed >= "
+                                    f"{required_range:.1f})."
+                                )
+                            range_only_fix_expected = True
+                            continue  # skip the judge entirely, retry without burning that call
 
             # Hand the judge the same real scene state the agent's own
             # attempt_history gets (2026-11-27, Eran's call) — role
@@ -1133,20 +1236,28 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 for a in decision.judge_feedback_acknowledgments
             ) or "(none — attempt 1, or last attempt never reached you)"
 
-            spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path)
+            spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path, live_scene=scene_transforms_this_attempt)
             spatial_text = (
                 format_spatial_breakdown_for_prompt(spatial_breakdown)
                 if spatial_breakdown is not None
                 else "(none cached for this scene)"
             )
 
+            key_shadow_targets = [
+                a.shadow_strength for a in decision.light_role_assignments
+                if a.role == LightRole.KEY and a.shadow_strength is not None
+            ]
+            target_shadow_strength_text = (
+                f"{max(key_shadow_targets):.2f}" if key_shadow_targets
+                else "n/a (no KEY light assigned a shadow_strength target this attempt)"
+            )
             judge_scene_state = (
                 f"Agent's committed plan: archetype={decision.mood_breakdown.strategy_archetype.value}, "
-                f"target_contrast={decision.mood_breakdown.target_contrast.value}, "
+                f"requires_high_contrast={decision.mood_breakdown.requires_high_contrast}, "
                 f"target_key_fill_ratio={decision.mood_breakdown.target_key_fill_ratio:.1f} "
                 "(the key:fill intensity ratio it says it's aiming for — compare against the REAL light "
                 "state below; a big gap between this and reality is itself worth calling out), "
-                f"target_shadow_strength={decision.mood_breakdown.target_shadow_strength:.2f} "
+                f"target_shadow_strength={target_shadow_strength_text} "
                 "(the KEY light's shadow_strength it committed to — compare against the real shadow_type/"
                 "shadow_strength in the light state below; shadow is a co-equal success factor with key "
                 "dominance, not a secondary detail, weigh it accordingly in your critique)\n\n"
@@ -1170,8 +1281,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             print(
                 f"[attempt {attempt}/{MAX_ATTEMPTS}] agent archetype={decision.mood_breakdown.strategy_archetype.value} "
                 f"genre={decision.mood_breakdown.genre!r} "
-                f"contrast={decision.mood_breakdown.target_contrast.value} "
-                f"changes={decision.changes_summary} | "
+                f"requires_high_contrast={decision.mood_breakdown.requires_high_contrast} | "
                 f"judge score={judgement.mood_match_score} passed={passed}"
             )
             print(

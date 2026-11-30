@@ -3080,3 +3080,170 @@ grading), not the key.
 originally asked for (paused mid-iteration to investigate the process
 doubts first, per his explicit instruction) — picking back up now that
 the pipeline is confirmed sound.
+
+## 2026-11-29 (same day, later): horror archetype split out of RESTRAINED/THREAT, iterated 4/10 -> 8/10 PASS
+
+**Why this started.** Eran flagged a real creative-direction doubt
+against a reference image (Dead Space-style): a near-total-black frame,
+one small distant cool light making fog/god-rays visible, two tiny
+practical glows, full silhouette acceptance — nothing like what the
+shared `RESTRAINED/THREAT` archetype (noir/thriller/horror together)
+actually prescribes, which is one dominant key light shaping the WHOLE
+room via a broad floor/wall falloff gradient. Confirmed by direct
+comparison, not assumed: the archetype genuinely was describing
+noir/thriller restraint, not horror.
+
+**Research before any rewrite.** Dispatched 3 parallel subagents to
+independently research real horror visual design (games + film) and
+propose an actionable archetype. All 3 converged on the same structural
+finding from different, real, named sources (ASC interviews with
+Alien/Exorcist/Se7en/Halloween/The Descent/Suspiria's own
+cinematographers, Dead Space's own GDC talks and developer interviews,
+Silent Hill/Darkwood/Outlast postmortems, a cited EEG fear-response
+study): horror is "void framing," not a dominant key. Near-total
+blackness is the DEFAULT state, light exists only as small, narrow,
+disconnected pools; "Hollywood Darkness" (turning everything down and
+calling it atmospheric) is a named, real anti-pattern, not a safety net.
+
+**Implementation, in order, each one surfacing the next problem:**
+
+1. **New `StrategyArchetype.HORROR` enum value**, split out of
+   `RESTRAINED` (which now covers only noir/thriller/eerie_lab). Grepped
+   the whole codebase for the old shared "horror, noir, thriller" label
+   by name, not just the enum definition — found and fixed 4 separate
+   hardcoded references across `agent.py`'s field docstrings and
+   `main.py`'s attempt-1 prompt override that all still lumped horror in
+   with noir/thriller's broad-key convention.
+2. **Rewrote the HORROR archetype's instructions** with the
+   research-backed rules: small key range (5-15% of the room diagonal —
+   the OPPOSITE direction from other archetypes' 25-40% FLOOR), near-zero
+   ambient (0.0-0.05), near-absent fill, hard shadow_type/shadow_strength
+   0.85-1.0, back/top-lit over the standard 30-45° frontal key angle,
+   load-bearing fog, meaningful vignette (0.4-0.6).
+3. **Found and fixed a real guardrail conflict, not a style question**:
+   `RANGE_DIAGONAL_FRACTION_FLOOR` (added 2026-11-26, requires a KEY's
+   real range >= 25% of the room diagonal) was actively REJECTING
+   horror's correct small-pool structure before it could ever reach the
+   judge — the exact mechanism that may have been forcing every past
+   horror attempt toward a broad key it never actually wanted. Gave
+   HORROR a CEILING instead of a floor (`HORROR_RANGE_DIAGONAL_FRACTION_CEILING`,
+   later tuned 0.20 -> 0.25, see below), branched in `main.py` by
+   archetype.
+4. **Found and fixed a second guardrail conflict**: `KEY_LIGHT_P90_LIFT_FLOOR`
+   (requires the attempt's whole-frame p90 brightness to clear the
+   scene's baseline p90) is the same documented whole-frame-percentile
+   blind spot already known from noir's history — a correctly tiny,
+   isolated horror pool covers too small a fraction of the frame to
+   reliably move that statistic. Skipped this guardrail for HORROR
+   specifically; the real void-framing structure doesn't need it, the
+   contrast-spread/p10-ceiling check already covers "is there a genuine
+   dark zone."
+5. **Verified live, found a THIRD conflict**: a correct attempt that did
+   EXACTLY what the new range-ceiling guardrail asked (narrow
+   `falloff_range` only) got bounced anyway by the older, unconditional
+   `no_transform_change` guardrail (2026-11-25, "must change
+   position/rotation every attempt"). Added a one-shot cross-attempt
+   exemption (`range_only_fix_expected`): waived for exactly the ONE
+   following attempt, only when it's verified (from the real diff, not
+   self-report) that the agent fixed exactly the range problem it was
+   told to fix.
+6. **Float-precision boundary bug**: a key landed its range at exactly
+   the new ceiling (3.2 vs ceiling 3.2) and still got rejected —
+   `range=3.200000047683716` from a float32 round-trip through Unity
+   vs. a float64 ceiling computed in Python. Added 1%/99% relative
+   tolerance to both the ceiling and floor range checks.
+7. **Found the judge itself was out of sync** — the single biggest
+   remaining blocker. A genuinely correct attempt (small range, hard
+   shadows, cool palette) reached the judge and scored 5/10; the judge's
+   own `shadow_structure`/`key_light_dominance` axis descriptions
+   explicitly penalize "a few small bright dots and nothing else" as a
+   failure mode — which is now literally the thing HORROR's archetype
+   asks the agent to produce. Added archetype-conditional exceptions to
+   both axes in `judge.py`: for `archetype=horror` specifically, a
+   small, sharp-edged, fog/vignette-supported pool with genuine
+   blackness around it scores well; the whole-frame p90/percentile logic
+   doesn't apply to a deliberately small pool.
+8. **Verified live: PASS 6/10** (`contrast_execution=5,
+   color_story_execution=6, shadow_structure=6, key_light_dominance=5`) —
+   judge's own words: "the horror void is present." First real pass
+   since the split.
+
+**Pushing past 6, with real evidence instead of a vibes-based unlock.**
+Eran pushed to go further — real frustration at plateauing 5-6/10 across
+this project's whole history. Pulled actual pixel stats off the passing
+frame before touching anything: `p90=19/255, p99=42/255, max=176/255`
+across the WHOLE frame, mean=14.2/255. Nothing was clipping anywhere,
+and the key was already at `intensity=18` — 90% of the then-current
+sanity ceiling `(0,20]`. The judge independently said the same thing in
+its own words ("needs more punch," "grading is eating too much of the
+gain from the key").
+
+- **Recalibrated the intensity sanity ceiling** in `tools.py`,
+  `(0, 20]` -> `(0, 30]` — this is a unit-sanity ceiling tracking real
+  measured headroom (nothing clipping at the old ceiling), not a loosened
+  creativity limiter; same category of guardrail Eran and I had
+  previously debated and left untouched without evidence — now there IS
+  evidence.
+- **Removed a wrong piece of my own instruction text**: the first
+  version of the HORROR archetype said "moderate intensity, don't chase
+  maximum brightness (3-8 on a 0-20 scale)," sourced from the subagent
+  research. Real evidence contradicted it directly — even at 18 (far
+  above that range) the render still wasn't bright enough. Corrected:
+  a small pool surrounded by near-zero ambient needs to be genuinely
+  intense where it lands, there's no horror-specific intensity discount.
+  Also fixed the stale exemption in `main.py`'s first-attempt override
+  text that told the agent NOT to use the "3-5x brightest existing
+  light" anchor for horror — removed, horror now gets the same anchor as
+  every other high-contrast archetype.
+- **Added explicit grading-vs-light guidance**: the judge's complaint
+  ("grading is eating too much gain from the key") was real — global
+  grading (post_exposure/contrast/saturation) applies to the WHOLE frame
+  including the key's own lit pool, and heavy values were crushing the
+  light's own peak output. Told the archetype to get the void from
+  ambient + the key's own range, not from stacking heavy grading on top.
+- **Bumped `HORROR_RANGE_DIAGONAL_FRACTION_CEILING` 0.20 -> 0.25**: a
+  passing attempt's key landed its range EXACTLY at the old ceiling
+  (zero headroom), and the judge's own "slightly widen, don't turn into
+  full-room fill" feedback had nowhere to go. Still a deliberately small
+  fraction, still clearly distinct from RESTRAINED/THREAT's 0.25+ FLOOR
+  — not a reversion to the broad-key behavior this guardrail exists to
+  block.
+- **Closed a recurring rim-light gap**: the archetype never actually
+  specified rim/secondary light's role at all. Two different eval runs
+  flagged it in OPPOSITE directions ("too backgroundy" in one, "too
+  bright, competing with the key" in the next) — a sign the agent was
+  guessing, not failing. Added explicit guidance: rim must stay
+  subordinate and narrow, a thin edge/depth cue only, never a second
+  pool rivaling the key; skip it entirely when unsure.
+
+**Verified live across the fix sequence** (6 real eval runs after the
+first pass, same `horror` task, same scene):
+- 7/10 (`contrast=7, color=7, shadow_structure=8, key_dominance=7`) —
+  intensity/grading fix alone.
+- 6/10 (rim flagged again, "too assertive") — confirmed the rim-guidance
+  gap was still live before that fix landed.
+- **8/10 PASS** (`contrast_execution=8, color_story_execution=7,
+  shadow_structure=8, key_light_dominance=7`) — rim fix live. Judge's
+  remaining notes are fine-grained (rim very slightly still present, a
+  small reposition suggestion), not structural "this doesn't look like
+  horror" complaints anymore.
+
+**Real lesson, not specific to horror**: a new archetype rarely breaks
+in isolation — it breaks by colliding with older, unconditional
+guardrails and judge calibration that assumed the previous (wrong, for
+this case) behavior space. 3 separate deterministic guardrails and the
+judge's own two scoring axes all needed an archetype-aware exception
+before the correct behavior could ever survive contact with the rest of
+the pipeline. Captured as a new skill,
+`software-development/agentic-guardrail-engineering`, for next time this
+project (or any other agentic retry-loop project) splits a classifier
+category or adds a new directional guardrail.
+
+**Not yet done:** Eran wants to keep squeezing past 8/10 toward a more
+consistently high, less fine-grained-notes score — next session's
+continuation point. `post_apocalyptic`'s still-pending genuine failure,
+and whether other archetypes (RESTRAINED/EXPANSIVE/SOFT_AMBIENT/
+NATURALISTIC) deserve the same per-genre split Eran originally asked
+for ("I want an archetype per mood/genre, that is different and
+unique") — horror was the first, proof-of-concept case, not necessarily
+the last.

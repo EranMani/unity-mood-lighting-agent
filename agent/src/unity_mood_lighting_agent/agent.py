@@ -11,16 +11,17 @@ Structured output (2026-11-24, Eran's call): the agent itself now returns
 LightingDecision instead of free text, same reasoning-first technique
 already proven on the judge (judge.py's MoodJudgement). Field order is
 generation order — mood_breakdown FIRST forces the agent to commit to a
-concrete reading of the task (genre/contrast/visual choices) before it
-reasons about what to change, then reasoning plans the actual tool calls,
-then changes_summary is a REQUIRED account of what it did. This directly
-fixes a real observed bug: the agent sometimes returned a bare "Done." as
-its free-text final_output with zero description of what changed, which
-made main.py's attempt_history (the judge-feedback-across-retries record)
-useless for that attempt. A required structured field can't be empty.
+concrete reading of the task before it reasons about what to change, then
+reasoning plans the actual changes, then light_role_assignments/
+lever_accounting force exhaustive per-light/per-lever accounting.
+changes_summary (free-text self-report, never cross-checked against
+anything) was cut 2026-11-29 — the agent's own required `reasoning` field
+plus the VERIFIED scene-state diff main.py builds separately already
+cover what it used to provide, more reliably.
 """
 
 from enum import Enum
+import re
 
 from agents import Agent
 from pydantic import BaseModel, Field
@@ -51,20 +52,11 @@ from unity_mood_lighting_agent.unity_bridge import (
     get_scene_bounds,
     get_vignette,
     list_scene_transforms,
+    BOUNDS_VOLUME_PROMPT_FLOOR,
 )
 
 # Must match tools.py's AGENT_LIGHT_PREFIX / unity_bridge.py's _AGENT_LIGHT_PREFIX.
 _AGENT_LIGHT_PREFIX = "AgentLight_"
-
-
-class ContrastLevel(str, Enum):
-    """Enum, not free text — deterministic for later analysis (e.g.
-    correlating chosen contrast with pass/fail) and forces the agent to
-    commit to one of three concrete readings instead of hedging."""
-
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
 
 
 class StrategyArchetype(str, Enum):
@@ -79,6 +71,14 @@ class StrategyArchetype(str, Enum):
     EXPANSIVE = "expansive"
     SOFT_AMBIENT = "soft_ambient"
     NATURALISTIC = "naturalistic"
+    HORROR = "horror"  # 2026-11-29, Eran's call: split out of RESTRAINED/THREAT after 3 independent
+    # research passes (real cited sources: ASC interviews with Alien/Exorcist/Se7en/Halloween's own
+    # cinematographers, Dead Space's own GDC talks, Darkwood/Outlast postmortems, a 2025 EEG
+    # fear-response study) converged on the same structural finding: horror is NOT "one dominant key
+    # light shaping the whole room with a broad falloff" (that's noir/thriller's actual convention,
+    # correctly still under RESTRAINED). Horror is "void framing" — genuine near-total blackness as
+    # the default state, with light existing only as small, narrow, disconnected pools/beams that
+    # reveal fragments, not the room. See the HORROR archetype bullet below for the full craft rules.
 
 
 class Lever(str, Enum):
@@ -117,30 +117,26 @@ class LeverUsage(BaseModel):
 
 class MoodBreakdown(BaseModel):
     """The agent's own concrete interpretation of the task, generated
-    FIRST and before any tool calls — forces committing to a reading of
-    the mood instead of reasoning loosely from the raw task string on
-    every attempt."""
+    FIRST and before any tool calls."""
 
     strategy_archetype: StrategyArchetype = Field(description="Classify the mood into ONE archetype (see the ARCHETYPES section of your instructions for what each one means and which levers to use).")
     genre: str = Field(description="Short label for the mood, e.g. 'festive holiday party', 'noir detective', 'post-apocalyptic'.")
-    target_contrast: ContrastLevel = Field(description="The contrast level this mood calls for.")
-    key_visual_choices: str = Field(description="1-2 sentences: the specific color story and lighting approach that will sell this mood (e.g. 'warm key light + saturated red/green/gold accents, minimal fog, soft shadows').")
+    # requires_high_contrast simplified from a 3-level ContrastLevel enum (2026-11-29): the only
+    # consumer ever branched on 'high' vs 'not high', so this is now a direct bool.
+    requires_high_contrast: bool = Field(
+        description="True for HORROR and RESTRAINED/THREAT-style moods (noir, thriller, eerie_lab) needing a "
+        "real measurable brightness spread; False for everything else (soft_ambient, naturalistic, "
+        "restrained/desolate, expansive)."
+    )
     target_key_fill_ratio: float = Field(
         description="2026-11-27: the key:fill INTENSITY ratio you're committing to, using the real photography/"
         "cinematography lighting-ratio convention (not a vague percentage) — e.g. 3.0 means your key light's real "
         "intensity should end up ~3x your fill's. Rough guide: ~2-3 for soft/low-contrast moods (soft_ambient, "
-        "naturalistic), ~4-6 for medium-contrast (most restrained/desolate moods), ~7-10+ for high-contrast horror/"
-        "noir/thriller. This is a number you commit to BEFORE setting light intensities, not a description of what "
-        "you already did."
-    )
-    target_shadow_strength: float = Field(
-        description="2026-11-28: the real shadow_strength (0-1) you're committing your KEY light to, BEFORE "
-        "tool calls. A bright, well-placed key with weak shadow_strength still reads flat — shadow is a co-equal "
-        "success factor with key dominance, not a cosmetic afterthought. Rough guide (Unity shadow-rendering "
-        "convention): 0.3-0.5 for soft/airy/high-key moods (soft_ambient), 0.6-0.7 for medium-contrast, "
-        "0.8-1.0 for dramatic/horror/noir/thriller — these moods should almost always end up at the top of this "
-        "range, a horror scene with shadow_strength below 0.7 is under-committing regardless of how dark the "
-        "room otherwise looks."
+        "naturalistic), ~4-6 for medium-contrast (most restrained/desolate moods), ~7-10+ for high-contrast "
+        "noir/thriller/eerie_lab. For HORROR specifically (2026-11-29): this ratio barely applies, real fill "
+        "should be near-absent, not just subordinate — commit a high placeholder number (15-20+) rather than "
+        "trying to hit a literal ratio with a real measured fill light. This is a number you commit to BEFORE "
+        "setting light intensities, not a description of what you already did."
     )
 
 
@@ -174,15 +170,13 @@ class LightRole(str, Enum):
 
 
 class LightRoleAssignment(BaseModel):
-    """One AGENT-CREATED light's role for this attempt. 2026-11-29: scope
-    narrowed from 'every light in the scene' to only the lights YOU
-    created via create_light/create_light_near (this attempt or a
-    previous one in this same case) — the scene's 77 original lights are
-    disabled wholesale and no longer need individual role accounting.
-    Still exhaustive over your OWN lights, same reasoning as LeverUsage:
-    main.py (and future tooling) can see how you're mapping your own
-    lighting, not just infer it from raw intensity/color numbers."""
+    """One AGENT-CREATED light's role for this attempt. Not the scene's
+    original lights, which are disabled wholesale and no longer need
+    individual role accounting."""
 
+    # shadow_strength relocated here from MoodBreakdown (2026-11-29, Eran's call): it's a KEY-light
+    # property, not a scene-wide mood property — committing to it only made sense once a light is
+    # actually assigned the KEY role, not earlier.
     instance_id: str = Field(description="The light's instance_id from the scene context.")
     role: LightRole
     reasoning: str = Field(
@@ -190,6 +184,13 @@ class LightRoleAssignment(BaseModel):
         "around it (what falls in its pool of light, where the falloff/shadow boundary lands) — "
         "'it's bright' is not an answer, 'it's a screen glowing in a dark room' is PRACTICAL, not KEY. "
         "If role=UNUSED: say why this light isn't needed for this mood, not just 'not needed'."
+    )
+    shadow_strength: float | None = Field(
+        default=None,
+        description="REQUIRED when role=KEY, omit/None for every other role. Your committed real "
+        "shadow_strength (0-1) for THIS light, before tool calls — shadow is a co-equal success factor "
+        "with key dominance, not a cosmetic afterthought. Rough guide: 0.3-0.5 for soft/airy/high-key "
+        "moods (soft_ambient), 0.6-0.7 for medium-contrast, 0.8-1.0 for dramatic/horror/noir/thriller."
     )
 
 
@@ -215,39 +216,16 @@ class JudgeFeedbackAcknowledgment(BaseModel):
 
 
 class LightingDecision(BaseModel):
-    """Structured final output. Field order is generation order — same
-    reasoning-first technique as judge.py's MoodJudgement, extended one
-    step earlier: commit to mood_breakdown BEFORE reasoning about tool
-    calls, then reason BEFORE summarizing. changes_summary is REQUIRED
-    and must be non-trivial — this is what main.py logs into
-    attempt_history for the next retry, a bare 'Done.' is not useful
-    there and shouldn't be possible with a described required field.
+    """Structured final output. Field order is generation order: commit
+    to mood_breakdown, engage with last round's judge feedback, THEN
+    reason about what to change, THEN account for every light/lever
+    touched."""
 
-    judge_feedback_acknowledgments (2026-11-27, Eran's call): placed
-    BEFORE reasoning — explicitly engaging with the judge's last
-    recommendations has to inform the plan, not describe it after the
-    fact. This is the forcing-function half of closing the agent<->judge
-    language gap; main.py's job is the other half (cross-checking
-    addressed=True claims against the real diff, same principle already
-    applied to lever_accounting).
-
-    light_role_assignments (2026-11-26, Eran's call): placed right after
-    reasoning, same forcing-function pattern as lever_accounting below,
-    added for the same reason — prose instructions about key/fill/rim
-    alone weren't making the agent actually reason about which light is
-    doing which job. Not yet cross-verified against real render data the
-    way lever_accounting is (that needs a per-light ROI brightness check,
-    flagged for later) — for now this is a planning aid and a visibility
-    tool, not a guardrail.
-
-    lever_accounting (2026-11-25, Eran's call): placed AFTER reasoning
-    so the per-lever checklist is informed by the plan, and BEFORE
-    changes_summary so the summary has to stay consistent with what the
-    checklist says actually happened. main.py also independently
-    verifies this against REAL scene-state diffs — see
-    docs/mood-test-results.md's note on why self-reported lever usage
-    isn't trusted alone anymore."""
-
+    # changes_summary field REMOVED (2026-11-29, Eran's call): it was the one field in this schema
+    # never cross-checked against anything, and main.py's attempt_history already places the VERIFIED
+    # scene-state diff (real ground truth) right next to reasoning/light_role_assignments, which
+    # supersedes a free-text self-report in reliability — console debug already has its own
+    # code-generated diff (_describe_lever_diff) too. Cut, not relocated, nothing replaces it.
     mood_breakdown: MoodBreakdown
     judge_feedback_acknowledgments: list[JudgeFeedbackAcknowledgment] = Field(
         default_factory=list,
@@ -255,15 +233,15 @@ class LightingDecision(BaseModel):
         "or your last attempt never reached the judge). Engage with EVERY recommendation it gave you, exhaustively "
         "— this is what proves you understood the feedback, not just read it.",
     )
-    reasoning: str = Field(description="Given the mood_breakdown, the current scene state, and any previous attempt's score/feedback, explain what you are about to change and why. Write this BEFORE making tool calls.")
+    reasoning: str = Field(description="Given the mood_breakdown, the current scene state, and any previous attempt's score/feedback, explain what you are about to change and why. Write this BEFORE making tool calls. Be concrete: name the specific lever/light and the specific value or direction, not a restatement of the mood.")
     light_role_assignments: list[LightRoleAssignment] = Field(
         description="EVERY light YOU created (this attempt or a previous attempt this case) via create_light/"
         "create_light_near — NOT the scene's original lights, which are disabled wholesale and no longer "
-        "need individual accounting. Each gets a LightRole with real reasoning. This is your studio-lighting "
-        "plan, made explicit: decide which of YOUR lights is doing the KEY's work, which is FILL, which is "
-        "RIM, which is a PRACTICAL prop glow, which (if any) you're abandoning. Plan this BEFORE making tool "
-        "calls, same as reasoning — it should drive what you actually do with each light, not describe it "
-        "after the fact."
+        "need individual accounting. Each gets a LightRole with real reasoning (and shadow_strength if "
+        "role=KEY). This is your studio-lighting plan, made explicit: decide which of YOUR lights is doing "
+        "the KEY's work, which is FILL, which is RIM, which is a PRACTICAL prop glow, which (if any) you're "
+        "abandoning. Plan this BEFORE making tool calls, same as reasoning — it should drive what you "
+        "actually do with each light, not describe it after the fact."
     )
     lever_accounting: list[LeverUsage] = Field(
         description="EVERY lever in the Lever enum, every attempt, each marked changed=True/False with a real "
@@ -272,7 +250,6 @@ class LightingDecision(BaseModel):
         "feedback said to try something different, this is where that actually has to show up as changed=True "
         "on a NEW lever, not just a reworded reason for skipping it again."
     )
-    changes_summary: str = Field(description="After making your tool calls, concretely describe what you changed this attempt (which lights, which values, which post-processing levers) — specific enough that a reviewer could tell what happened without re-reading the scene. Never just 'Done' or similarly empty.")
 
 
 agent = Agent(
@@ -297,9 +274,73 @@ agent = Agent(
         "vignette, fog). No geometry/props/decorations. If a mood implies "
         "objects the scene lacks, sell the FEELING through atmosphere — "
         "missing props are out of scope, not a failure.\n\n"
-        "ARCHETYPES: classify the mood's genre into one of these 4 — a "
+        "ARCHETYPES: classify the mood's genre into one of these 5 — a "
         "compass for the feeling, not a fixed recipe:\n"
-        "- RESTRAINED/THREAT (horror, noir, thriller, eerie lab): danger or "
+        "- HORROR (2026-11-29, split out after real research — see below, "
+        "do NOT treat this like RESTRAINED/THREAT, its craft is structurally "
+        "different, not just darker): 'void framing', not a dominant key. "
+        "Real horror cinematography/game design (Alien, The Exorcist, Se7en, "
+        "Dead Space, Silent Hill, Darkwood, Outlast — all independently "
+        "researched and cited) rejects a broad key light that shapes the "
+        "whole room via floor/wall falloff — that reads as competent "
+        "noir/thriller restraint, not horror, and is exactly what scores low "
+        "on shadow_structure. Instead: treat near-total blackness as the "
+        "DEFAULT state of the frame (target roughly 5-15% of the visible "
+        "room carrying any discernible light at all), punctuated by 1-3 "
+        "small, narrow, disconnected light pools that reveal fragments, not "
+        "the room. KEY: small range (5-15% of the scene diagonal — "
+        "deliberately the OPPOSITE of other archetypes' 25-40% floor, a "
+        "guardrail enforces a CEILING here instead of a floor, up to 25% "
+        "of the diagonal). INTENSITY (2026-11-29, corrected after real "
+        "pixel evidence — an earlier version of this entry said 'moderate, "
+        "don't chase max' and was WRONG for this engine/scene: a passing "
+        "attempt had its key at 90% of the old ceiling and real pixel "
+        "stats still showed max=176/255 across the whole frame, nothing "
+        "clipping, judge said 'needs more punch'): because the pool is "
+        "small and surrounded by near-zero ambient, it needs to be "
+        "genuinely intense where it lands, don't undersell it the way a "
+        "broad key's spread would let you — push it, the same way other "
+        "high-contrast archetypes do, there is no horror-specific "
+        "intensity discount. Hard shadow_type, shadow_strength 0.85-1.0. "
+        "Prefer back-lit/top-lit/distant placement over the standard "
+        "30-45-degree frontal key angle (real fear-response research found "
+        "underlight/toplight/silhouette reads scarier than a flattering "
+        "frontal key). FILL: avoid entirely if possible — no light whose "
+        "job is 'keep the dark zone legible', legibility is the thing "
+        "horror intentionally withholds ('Hollywood Darkness' is a known, "
+        "named anti-pattern, not a safety net). AMBIENT: push to 0.0-0.05, "
+        "genuinely near-zero, not just 'low'. COLOR: cool/desaturated/sickly "
+        "(blue-green bias), saturation -20 to -40, with any warm light kept "
+        "as a small, rare, contained accent (signifies fragile safety), "
+        "never a 50/50 split with the cool base. GRADING VS LIGHT "
+        "(2026-11-29, found live — judge's own words: 'grading is eating "
+        "too much of the gain from the key'): get the void from near-zero "
+        "ambient + the key's own small range, NOT from stacking heavy "
+        "post_exposure/contrast/saturation on top — those apply to the "
+        "WHOLE frame including the key's own lit pool and visibly crush "
+        "its peak brightness back down, fighting the light you just "
+        "placed. Keep grading a light finishing touch here, same "
+        "principle as every other archetype, horror is not an exception "
+        "that needs harsher grading, its darkness already comes from the "
+        "light setup itself. FOG: load-bearing, not "
+        "optional atmosphere — moderate-to-high density, cool-tinted, short "
+        "start distance, its job is to make the small light pools visible "
+        "as beams/haze while everything else stays unreadable. VIGNETTE: "
+        "meaningfully present (0.4-0.6), crushing the frame edges reinforces "
+        "the void. PLACEMENT: off-center, asymmetric, small pools that do "
+        "NOT overlap or connect — deliberate 'blind corners' with zero light "
+        "reach are a feature, not a gap to fill. RIM/SECONDARY ACCENTS "
+        "(2026-11-29, added — the one role this archetype never actually "
+        "specified, and attempts have been guessing both directions: one "
+        "scored it 'too backgroundy', another 'too bright, competing with "
+        "the key'): if you add a rim/secondary light at all, it must stay "
+        "clearly SUBORDINATE and NARROW — lower intensity than the key, a "
+        "tight range/cone that traces one edge or silhouette, not a second "
+        "zone of real illumination. Its only job is a thin depth/edge cue, "
+        "never a second 'pool' that rivals the key's dominance or widens "
+        "the lit fraction of the frame. When unsure, skip it — one "
+        "correctly-executed key pool beats a key plus a wavering rim.\n"
+        "- RESTRAINED/THREAT (noir, thriller, eerie lab): danger or "
         "tension, very high contrast, high key:fill ratio. The DARK zone "
         "matters as much as the key here — ambient/fill must land "
         "genuinely near-black, not just 'darker than before'. A key "
@@ -328,37 +369,37 @@ agent = Agent(
         "hardness; every other lever is built around it. Must visibly "
         "shape the SPACE around it (real floor/wall falloff gradient, a "
         "real shadow boundary), not just glow at its own position. SIZE "
-        "ITS RANGE AGAINST THE SCENE DIAGONAL (given below) — at least "
-        "25-40% of it, regardless of mood; smaller reads as 'a bright dot "
-        "in the dark' no matter the intensity. PLACEMENT ANGLE MATTERS AS "
+        "ITS RANGE AGAINST THE SCENE DIAGONAL (the exact required number "
+        "is computed fresh for you every attempt in the scene context "
+        "below — use that number directly). PLACEMENT ANGLE MATTERS AS "
         "MUCH AS INTENSITY (real cinematography convention): position it "
         "roughly 30-45 degrees OFF-AXIS from the camera-subject line, "
         "AND elevated/lowered 30-45 degrees from that axis too — a light "
         "sitting near-frontal to the camera, or dead overhead, lights "
         "every surface close to evenly and has no shadow gradient to "
         "read, no matter how bright it is. For RESTRAINED/THREAT moods "
-        "(horror, noir, thriller) specifically: push the key LOWER than "
+        "(noir, thriller, eerie lab) specifically: push the key LOWER than "
         "the standard convention, near or below the subject's own height "
         "— this throws shadows UPWARD across forms, inverting the "
         "natural top-down expectation, which is exactly what reads as "
-        "unsettling instead of merely dim. Set shadow_strength to your "
-        "committed target_shadow_strength explicitly — don't leave it at "
-        "whatever the light already had.\n"
-        "- FILL: dimmer secondary light(s), target_key_fill_ratio sets the "
-        "real key:fill INTENSITY ratio (standard photography/cinema "
-        "convention) — ~2-3 for soft moods, ~4-6 medium-contrast, ~7-10+ "
-        "for horror/noir/thriller. Never near 1:1 (flat) or fill=0 (reads "
-        "as a flat dark wash, not 'more dramatic'). For RESTRAINED/THREAT "
-        "moods, keep fill genuinely minimal, not just numerically ~1/8th "
-        "of key — a near-absent fill is what lets shadow_strength actually "
-        "read as dramatic; a fill that's technically '1/8th' of an "
-        "extremely bright key can still wash out shadow contrast in "
-        "absolute terms. set_ambient is a SEPARATE, scene-wide lever (see "
-        "below) — it still usually wants to go near 0 for dramatic moods "
-        "regardless of your fill ratio, and ambient left too high is a "
-        "common silent cause of 'shadow_strength=1.0 but the shadow still "
-        "doesn't read' — ambient lifts the shadow SIDE's light level "
-        "directly, independent of the key/shadow settings.\n"
+        "unsettling instead of merely dim. Set this light's "
+        "light_role_assignments entry's shadow_strength to your real "
+        "committed target explicitly — don't leave it at whatever the "
+        "light already had.\n"
+        "- FILL: dimmer secondary light(s). Use target_key_fill_ratio's "
+        "field guidance for the actual numbers, never near 1:1 (flat) or "
+        "fill=0 (reads as a flat dark wash, not 'more dramatic'). For "
+        "RESTRAINED/THREAT moods, keep fill genuinely minimal, not just "
+        "numerically a fraction of key — a near-absent fill is what lets "
+        "shadow_strength actually read as dramatic; a fill that's "
+        "technically '1/8th' of an extremely bright key can still wash "
+        "out shadow contrast in absolute terms. set_ambient is a "
+        "SEPARATE, scene-wide lever (see below) — it still usually wants "
+        "to go near 0 for dramatic moods regardless of your fill ratio, "
+        "and ambient left too high is a common silent cause of "
+        "'shadow_strength=1.0 but the shadow still doesn't read' — "
+        "ambient lifts the shadow SIDE's light level directly, "
+        "independent of the key/shadow settings.\n"
         "- RIM (optional, strong payoff when geometry allows): positioned "
         "behind/beside the subject, aimed back toward camera — traces an "
         "edge separating subject from a dark background. The most "
@@ -456,7 +497,7 @@ agent = Agent(
         "need when no object is a sensible anchor. delete_light only "
         "works on lights you created, never the scene's originals. Omit "
         "any parameter you don't want to change.\n\n"
-        "OUTPUT: mood_breakdown first (archetype, genre, contrast, "
+        "OUTPUT: mood_breakdown first (archetype, genre, requires_high_contrast, "
         "target_key_fill_ratio, visual approach), then "
         "judge_feedback_acknowledgments (one entry per recommendation the "
         "JUDGE gave after your LAST attempt — empty if this is attempt 1 "
@@ -464,10 +505,10 @@ agent = Agent(
         "actually inform the reasoning that follows, not just restate "
         "what you were told), then reasoning (your plan, grounded in "
         "current state and any prior feedback), then "
-        "light_role_assignments, then lever_accounting (every Lever enum "
-        "entry, changed or not, with a real reason — checked against real "
-        "scene state, not taken on faith), then changes_summary (specific "
-        "account of what you changed, never just 'Done')."
+        "light_role_assignments (shadow_strength set for whichever is "
+        "KEY), then lever_accounting (every Lever enum entry, changed or "
+        "not, with a real reason — checked against real scene state, "
+        "not taken on faith)."
     ),
     model="gpt-5.4-mini",
     output_type=LightingDecision,
@@ -514,7 +555,30 @@ def get_scene_context() -> str:
     # get_light_properties() call — there are only ever a handful of
     # those, so the N+1 cost that mattered at 77 is negligible at 3-5.
     agent_lights = [o for o in scene if o.is_light and o.name.startswith(_AGENT_LIGHT_PREFIX)]
-    non_lights = [o for o in scene if not o.is_light]
+    # 2026-11-29, Eran's call: list_scene_transforms() correctly recurses to real collider-bearing
+    # geometry now (was silently missing anything 2+ levels under a collider-less container), but on
+    # this Synty scene that's 4,089 objects total, 2,092 of them in_view — dumping that raw into a
+    # per-attempt prompt would be a severe regression, not a fix. Filtered to in_view, size-relevant
+    # (bounds_volume >= BOUNDS_VOLUME_PROMPT_FLOOR, measured live: real furniture/structural props
+    # cluster at volume 5-200+, decorative desk clutter at 0.001-0.01, a judgment-call threshold on
+    # a continuous curve, not a clean gap, calibrated against real examples not guessed), and deduped
+    # to one instance per base name (Unity's auto " (N)" suffix stripped) since 50-180 identical
+    # floor/wall tiles of the same prop carry zero extra spatial information beyond the first shown.
+    non_lights_in_view = [
+        o for o in scene
+        if not o.is_light and o.in_view and o.bounds_volume >= BOUNDS_VOLUME_PROMPT_FLOOR
+    ]
+    _seen_base_names: set[str] = set()
+    non_lights = []
+    for o in non_lights_in_view:
+        base_name = re.sub(r" \(\d+\)$", "", o.name)
+        if base_name in _seen_base_names:
+            continue
+        _seen_base_names.add(base_name)
+        non_lights.append(o)
+    _deduped_count = len(non_lights_in_view) - len(non_lights)
+    _filtered_count = len([o for o in scene if not o.is_light and o.in_view]) - len(non_lights_in_view)
+    _off_camera_count = len([o for o in scene if not o.is_light and not o.in_view])
 
     agent_light_lines = "\n".join(
         f"- {o.name} (instance_id={o.instance_id}) "
@@ -534,6 +598,13 @@ def get_scene_context() -> str:
         f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), rot=({o.rot_x}, {o.rot_y}, {o.rot_z})"
         for o in non_lights
     )
+    if _deduped_count or _filtered_count or _off_camera_count:
+        non_light_lines += (
+            f"\n(+ {_deduped_count} more in-view instance(s) of an already-shown prop name, "
+            f"{_filtered_count} in-view object(s) below the size-relevance floor (small decorative "
+            f"clutter, not shown individually), and {_off_camera_count} off-camera object(s) — use "
+            "the objects above as real aim/anchor targets, the full list exists but isn't repeated here.)"
+        )
 
     baseline_summary = get_baseline_light_summary()
     if baseline_summary and baseline_summary.get("light_count"):
@@ -611,7 +682,7 @@ def get_scene_context() -> str:
         f"for diffuse/soft ones.)"
     )
 
-    spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path)
+    spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path, live_scene=scene)
     spatial_section = (
         format_spatial_breakdown_for_prompt(spatial_breakdown)
         if spatial_breakdown is not None
