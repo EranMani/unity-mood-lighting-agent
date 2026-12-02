@@ -367,16 +367,34 @@ class CaptureResult(BaseModel):
     height: int
 
 
-def capture_game_view(output_path: str | None = None) -> CaptureResult:
-    """Capture the Game view (actual rendered scene, not editor gizmos/grid)
-    as a PNG. This is what a judge agent should see, not `scene_view` or
-    `editor_window`. Defaults to a fresh temp file if output_path isn't
-    given. Deterministic wrapper around the Unity CLI call — scoring the
-    image is the agent's job, not this function's."""
-    if output_path is None:
-        fd, output_path = tempfile.mkstemp(suffix=".png", prefix="mood_capture_")
-        os.close(fd)
+GI_SETTLE_FRAMES = 60
+"""Number of extra renders to drive before a "real" capture on a scene with
+active Surface Cache GI (2026-12-02, Eran's call after measuring it live).
+SCGI is a progressive, ray-traced + temporally-filtered renderer — it needs
+several frames after any change before its patches reflect the new state.
+Verified live, twice independently: capturing immediately after a
+bounce_intensity change vs. after this many settle-renders showed a ~28%
+mean-brightness shift and 35-44% of pixels differing by >10/255 on the IDENTICAL
+scene state, pure settle-time noise contaminating every past GI measurement in
+this project. Tried to find a cheaper number first (10/20/40 samples) but
+those came back flat/non-monotonic — short windows are dominated by the
+renderer's own per-frame noise, not real signal, so 60 is the only value
+actually verified end-to-end. Known cost: ~1.4s per settle-render (CLI
+subprocess overhead, not render time) = ~85s added per real capture. Eran's
+explicit call: correctness over this eval loop's speed, revisit lowering it
+only if real suite runtime becomes a problem — don't re-guess a lower number
+from a short noisy sample again."""
 
+
+def _capture_game_view_once(output_path: str) -> CaptureResult:
+    """One real Game-view capture via the Unity CLI — the only render entry
+    point this project drives directly. Never replace this with a raw
+    `Camera.Render()` loop to fake extra frames: that re-enters URP's
+    RenderGraph outside its normal per-frame sequencing and corrupts its
+    pooled render-pass state (confirmed live, 2026-12-02: 720 silent
+    "not inside a Renderpass" / render-target-size-mismatch console errors
+    from exactly that). Driving settling through N repeats of this same
+    proven-clean call is slower but has zero corruption risk."""
     result = subprocess.run(
         [
             UNITY_EXE,
@@ -394,6 +412,38 @@ def capture_game_view(output_path: str | None = None) -> CaptureResult:
     )
     raw = json.loads(result.stdout)
     return CaptureResult(path=raw["savedPath"], width=raw["width"], height=raw["height"])
+
+
+def capture_game_view(output_path: str | None = None, settle: bool | None = None) -> CaptureResult:
+    """Capture the Game view (actual rendered scene, not editor gizmos/grid)
+    as a PNG. This is what a judge agent should see, not `scene_view` or
+    `editor_window`. Defaults to a fresh temp file if output_path isn't
+    given. Deterministic wrapper around the Unity CLI call — scoring the
+    image is the agent's job, not this function's.
+
+    `settle`: whether to drive GI_SETTLE_FRAMES extra renders first so a
+    progressive GI renderer has converged before the capture that actually
+    gets scored. None (default) auto-detects via `scene_has_active_scgi()`
+    — scenes without SCGI wired up (e.g. the outdoor Forest scene) pay none
+    of this cost. Pass False explicitly to skip settling even on a GI scene
+    (e.g. for a cheap mid-reasoning preview image, not a scored result)."""
+    if output_path is None:
+        fd, output_path = tempfile.mkstemp(suffix=".png", prefix="mood_capture_")
+        os.close(fd)
+
+    if settle is None:
+        settle = scene_has_active_scgi()
+
+    if settle:
+        fd, warmup_path = tempfile.mkstemp(suffix=".png", prefix="mood_capture_warmup_")
+        os.close(fd)
+        try:
+            for _ in range(GI_SETTLE_FRAMES):
+                _capture_game_view_once(warmup_path)
+        finally:
+            os.remove(warmup_path)
+
+    return _capture_game_view_once(output_path)
 
 
 def scene_has_active_scgi() -> bool:

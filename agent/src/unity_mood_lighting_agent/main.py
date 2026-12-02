@@ -39,6 +39,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -60,6 +61,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     capture_scene_baseline,
     check_frame_contrast,
     check_frame_visibility,
+    check_rotation_aims_at_geometry,
     disable_baseline_lights,
     ensure_scene_ready,
     get_active_scene,
@@ -453,9 +455,9 @@ def _serialize_decision(
     call site."""
     return (
         f"YOUR DECISION (attempt {attempt}):\n"
-        f"Reasoning: {decision.reasoning}\n\n"
+        f"Atmosphere reasoning: {decision.atmosphere_plan.reasoning}\n\n"
         f"Your role assignments:\n{role_json}\n\n"
-        f"Your emissive adjustments: {[a.model_dump() for a in decision.emissive_adjustments] or '(none this attempt)'}\n\n"
+        f"Your emissive adjustments: {[a.model_dump() for a in decision.atmosphere_plan.emissive_adjustments] or '(none this attempt)'}\n\n"
         f"VERIFIED changes (real scene diff, not self-report):\n"
         f"levers changed: {sorted(attempt_levers)}\n"
         f"lights created: {sorted(created_lights)}\n"
@@ -474,7 +476,13 @@ def _log_result(
     judgement,
     case_name: str | None = None,
     run_timestamp: datetime | None = None,
+    guardrail_firings: list[str] | None = None,
 ) -> None:
+    """guardrail_firings (2026-12-02): every guardrail this case fired
+    BEFORE reaching this passing/final judge call, if any — a case can
+    pass and still have burned attempts on guardrail corrections first;
+    visible here so that cost pattern isn't invisible just because the
+    case ultimately passed."""
     ts = run_timestamp or datetime.now(timezone.utc)
     entry = {
         "timestamp": ts.isoformat(),
@@ -497,7 +505,11 @@ def _log_result(
         "dominant_color_temp": judgement.dominant_color_temp,
         "contrast_level": judgement.contrast_level,
         "notes": judgement.reasoning,
+        "guardrail_history": guardrail_firings or [],
     }
+    if guardrail_firings:
+        counts = Counter(guardrail_firings)
+        print(f"[guardrail summary] this case fired: {dict(counts)} ({len(guardrail_firings)} total across all attempts)")
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
@@ -509,13 +521,22 @@ def _log_guardrail_rejection(
     details: dict,
     case_name: str | None = None,
     run_timestamp: datetime | None = None,
+    all_firings: list[str] | None = None,
 ) -> None:
     """Separate from _log_result — this is a guardrail catch, not a judge
     score. No MoodJudgement exists here (judge was never called, that's
     the whole point — save the LLM call on a frame with nothing to
     score). guardrail_name/details generalized 2026-11-24 to cover both
     the visibility guardrail (near-black) and the contrast guardrail
-    (too flat for a high-contrast mood), same shape, different checks."""
+    (too flat for a high-contrast mood), same shape, different checks.
+
+    all_firings (2026-12-02): every guardrail this CASE fired, in order,
+    not just the one that finally ended it — e.g. ['no_emissive_change',
+    'horror_grading_exceeds_post_gi_ceiling'] shows two different
+    guardrails bit across the case's attempts, not just the last one.
+    Written into the jsonl entry AND printed as a one-line case summary,
+    so the pattern ("why does this case only get 1 real judge attempt")
+    is visible without re-reading the whole console transcript."""
     ts = run_timestamp or datetime.now(timezone.utc)
     entry = {
         "timestamp": ts.isoformat(),
@@ -524,8 +545,12 @@ def _log_guardrail_rejection(
         "attempts_used": attempt,
         "passed": False,
         "guardrail_rejected": guardrail_name,
+        "guardrail_history": all_firings or [guardrail_name],
         **details,
     }
+    if all_firings:
+        counts = Counter(all_firings)
+        print(f"[guardrail summary] this case fired: {dict(counts)} ({len(all_firings)} total across all attempts)")
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
@@ -575,6 +600,26 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
     # verified fact, not a guess.
     prev_lever_snapshot = _snapshot_lever_state()
     levers_touched_this_run: set[str] = set()
+    # 2026-12-02, Eran's call: every guardrail firing this whole case,
+    # final-attempt or not — the ONLY place this was visible before was
+    # scattered per-attempt console prints; a guardrail that fires on a
+    # non-final attempt (e.g. attempt 2 of 3) never reached
+    # mood_test_log.jsonl at all, only the LAST attempt's rejection did.
+    # Appended at every guardrail's own print() site below, read back by
+    # _log_guardrail_rejection/_log_result at the end for a real per-case
+    # summary — not to add a new agent/mechanism, just actual visibility
+    # into something that was already happening and already being missed.
+    guardrail_firings: list[str] = []
+    # 2026-12-02, Eran's call: judge->agent rotation feedback loop. When a
+    # judge call recommends lever=ROTATION for a specific light, that
+    # light's instance_id goes in here for exactly the NEXT attempt. If
+    # that next attempt's REAL aim (verified via check_rotation_aims_at_geometry,
+    # not the agent's own claim) still hits the same object as last attempt,
+    # a guardrail fires — "you were told to fix rotation, you did not."
+    # Direct judge<->agent wiring instead of hoping prose nudges work, same
+    # reasoning as every other guardrail added this session.
+    key_rotation_fix_pending: set[str] = set()
+    last_real_aim_hit: dict[str, str | None] = {}
 
     # Spatial ground-base (Eran's call, 2026-11-24): create-if-missing,
     # cached per scene — geometry doesn't change between moods or
@@ -730,7 +775,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 f"{decision.mood_breakdown.strategy_archetype.value} "
                 f"genre={decision.mood_breakdown.genre} "
                 f"requires_high_contrast={decision.mood_breakdown.requires_high_contrast} "
-                f"reasoning={decision.reasoning[:120]!r}"
+                f"atmosphere_reasoning={decision.atmosphere_plan.reasoning[:120]!r}"
             )
             for assignment in decision.light_role_assignments:
                 print(f"  [role] {assignment.instance_id}: {assignment.role.value} — {assignment.reasoning}")
@@ -839,6 +884,79 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             for target, real in key_shadow_pairs:
                 print(f"  [shadow] target_shadow_strength={target:.2f} real_key_shadow_strength={real:.2f}")
 
+            # Same target-vs-real cross-check for the new 2026-12-02 KEY-only
+            # target_effective_brightness field, same pattern as shadow above.
+            key_brightness_pairs = [
+                (a.target_effective_brightness, s["intensity"] * max(s["color"]) * max(s["bounce_intensity"] or 1.0, 1.0))
+                for s in real_light_state
+                for a in decision.light_role_assignments
+                if a.instance_id == s["instance_id"] and a.role == LightRole.KEY
+                and a.target_effective_brightness is not None and s.get("intensity") is not None
+            ]
+            for target, real in key_brightness_pairs:
+                print(f"  [brightness] target_effective_brightness={target:.2f} real_effective_brightness={real:.2f}")
+
+            # Same target-vs-real cross-check for the new 2026-12-02 aim_at_instance_id
+            # field — reuses check_rotation_aims_at_geometry (the same raycast the
+            # create_light guardrail already uses) against the light's REAL current
+            # position+rotation, so this asks "what does the light actually hit right
+            # now", not a geometric angle-difference comparison.
+            transforms_by_id = {o.instance_id: o for o in scene_transforms_this_attempt}
+            rotation_fix_violations = []
+            for a in decision.light_role_assignments:
+                if a.role == LightRole.KEY and a.aim_at_instance_id:
+                    light_t = transforms_by_id.get(a.instance_id)
+                    target_t = transforms_by_id.get(a.aim_at_instance_id)
+                    if light_t is None:
+                        continue
+                    claimed_name = target_t.name if target_t is not None else f"(unknown id {a.aim_at_instance_id})"
+                    aim_check = check_rotation_aims_at_geometry(
+                        (light_t.pos_x, light_t.pos_y, light_t.pos_z),
+                        (light_t.rot_x, light_t.rot_y, light_t.rot_z),
+                        self_id=a.instance_id,
+                    )
+                    real_hit = aim_check.hit_name if aim_check.hit else None
+                    verdict = "MATCH" if aim_check.hit and target_t is not None and aim_check.hit_name == target_t.name else "MISMATCH"
+                    print(f"  [aim] claimed_target={claimed_name} real_hit={real_hit or '(nothing)'} {verdict}")
+                    if (
+                        a.instance_id in key_rotation_fix_pending
+                        and real_hit is not None
+                        and real_hit == last_real_aim_hit.get(a.instance_id)
+                    ):
+                        rotation_fix_violations.append((a.instance_id, real_hit))
+                    last_real_aim_hit[a.instance_id] = real_hit
+
+            if rotation_fix_violations:
+                print(
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} judge explicitly asked for a rotation "
+                    f"fix last attempt, but this light still really aims at the SAME object as before "
+                    f"({rotation_fix_violations}) — rejected before judge call"
+                )
+                guardrail_firings.append("rotation_fix_not_applied")
+                feedback = (
+                    f"The judge's last recommendation asked you to fix this light's rotation/aim: "
+                    f"{[v[0] for v in rotation_fix_violations]}. Verified from REAL scene state (not your "
+                    f"own claim): this light's rotation STILL actually hits the exact same object as last "
+                    f"attempt ({rotation_fix_violations}) — whatever aim_at_instance_id you stated, the "
+                    "real rotation never changed. Call aim_light_at with a genuinely DIFFERENT target "
+                    "object (or set_object_transform with a real new rotation), then confirm your "
+                    "aim_at_instance_id matches that new real target."
+                )
+                attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                if attempt == MAX_ATTEMPTS:
+                    _log_guardrail_rejection(
+                        task, attempt, "rotation_fix_not_applied", {"violations": rotation_fix_violations}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
+                    )
+                    result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
+                    shutil.copyfile(result_shot.path, latest_dir / "result.png")
+                    print(f"[screenshot] result saved: {result_shot.path} (+ latest/)")
+                    return (
+                        f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: rotation fix "
+                        f"the judge asked for was never actually applied ({rotation_fix_violations})."
+                    )
+                continue  # skip the judge entirely, retry without burning that call
+
             # Deterministic lever-usage diff, same scene-reads as above —
             # independent of decision.lever_accounting's self-report.
             new_lever_snapshot = _snapshot_lever_state()
@@ -903,6 +1021,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     f"{severity:.2f} >= floor {GRADING_SEVERITY_FLOOR} — rejected before "
                     "any render/judge call"
                 )
+                guardrail_firings.append("grading_severity")
                 feedback = (
                     f"Your last attempt's combined post-processing (post_exposure, contrast, "
                     f"saturation, color_filter, vignette) scored a severity of {severity:.2f} on a "
@@ -918,6 +1037,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 if attempt == MAX_ATTEMPTS:
                     _log_guardrail_rejection(
                         task, attempt, "grading_severity", {"severity": severity}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
                     shutil.copyfile(result_shot.path, latest_dir / "result.png")
@@ -946,23 +1066,34 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # this exemption.
             this_attempt_is_range_only_fix = range_only_fix_expected and "falloff_range" in attempt_levers
             range_only_fix_expected = False  # one-shot: never carries past this check
-            if "position" not in attempt_levers and "rotation" not in attempt_levers and not this_attempt_is_range_only_fix:
+            # 2026-12-02, Eran's call: fixed to match the already-proven
+            # cumulative pattern (same fix bounce_intensity's sibling
+            # guardrail got on 2026-11-30) — checks levers_touched_this_run
+            # (accumulated across the WHOLE case, see its own comment near
+            # declaration) instead of this attempt's own diff. The old
+            # per-attempt version wrongly rejected a correct attempt 3 that
+            # had already moved a light earlier in the case and correctly
+            # left position/rotation alone to fix something else this time.
+            if "position" not in levers_touched_this_run and "rotation" not in levers_touched_this_run and not this_attempt_is_range_only_fix:
                 print(
-                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} changed no light's position or "
-                    "rotation — rejected before judge call"
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} no light's position or rotation has "
+                    "EVER been changed this case — rejected before judge call"
                 )
+                guardrail_firings.append("no_transform_change")
                 feedback = (
-                    "Your last attempt did not move or rotate a single light (verified from real "
-                    "scene state, not your own report) — this is now a hard requirement, not optional. "
-                    "You MUST change at least one light's position or rotation this attempt, in "
-                    "addition to whatever else you do. If the existing fixtures' positions genuinely "
-                    "can't serve this mood, create_light/create_light_near a NEW light exactly where "
-                    "the mood needs one instead of only retuning what's already there."
+                    "No light's position or rotation has EVER been changed across this whole case so far "
+                    "(verified from real scene state, not your own report) — this is now a hard "
+                    "requirement, not optional. You MUST change at least one light's position or rotation "
+                    "at some point in this case (it does not have to be THIS specific attempt, if an "
+                    "earlier attempt already did it you're covered — but none has yet). If the existing "
+                    "fixtures' positions genuinely can't serve this mood, create_light/create_light_near a "
+                    "NEW light exactly where the mood needs one instead of only retuning what's already there."
                 )
                 attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
                 if attempt == MAX_ATTEMPTS:
                     _log_guardrail_rejection(
                         task, attempt, "no_transform_change", {}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
                     shutil.copyfile(result_shot.path, latest_dir / "result.png")
@@ -987,26 +1118,38 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # not the cached/deduped spatial breakdown, so it can't be
             # fooled by a stale empty cache) — a scene with zero emissive
             # material would make this an impossible, not a safety, check.
+            # 2026-12-02, Eran's call: fixed to match the already-proven
+            # cumulative pattern (same fix no_transform_change got above,
+            # same pattern bounce_intensity's sibling guardrail got on
+            # 2026-11-30) — checks levers_touched_this_run (accumulated
+            # across the WHOLE case) instead of this attempt's own diff.
+            # Real data confirmed the bug: 8 of 8 eval runs fired this
+            # guardrail on attempt 1 every single time, because it demanded
+            # the emissive lever be touched EVERY attempt forever, even
+            # after it was already correctly set once.
             emissive_candidates_exist = len(list_emissive_materials()) > 0
-            if emissive_candidates_exist and "emissive" not in attempt_levers:
+            if emissive_candidates_exist and "emissive" not in levers_touched_this_run:
                 print(
-                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} changed no emissive material "
-                    "— rejected before judge call"
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} no emissive material has EVER "
+                    "been changed this case — rejected before judge call"
                 )
+                guardrail_firings.append("no_emissive_change")
                 feedback = (
-                    "Your last attempt did not touch any object's emissive material (verified from "
-                    "real scene state, not your own report) — this scene has real emissive candidates "
-                    "available (see SCENE EMISSIVE OBJECTS in your context) and EMISSIVE is now a hard "
-                    "requirement, not optional. You MUST call set_emissive_properties on at least one "
-                    "real candidate this attempt, in addition to whatever else you do. Cross-reference "
-                    "the candidate list against what you actually see glowing in your own camera "
-                    "screenshot to pick a sensible target — you do not have to make it dramatic, but "
+                    "No object's emissive material has EVER been touched across this whole case so far "
+                    "(verified from real scene state, not your own report) — this scene has real emissive "
+                    "candidates available (see SCENE EMISSIVE OBJECTS in your context) and EMISSIVE is now "
+                    "a hard requirement, not optional. You MUST call set_emissive_properties on at least "
+                    "one real candidate at some point in this case (it does not have to be THIS specific "
+                    "attempt, if an earlier attempt already did it you're covered — but none has yet). "
+                    "Cross-reference the candidate list against what you actually see glowing in your own "
+                    "camera screenshot to pick a sensible target — you do not have to make it dramatic, but "
                     "you do have to genuinely use the tool."
                 )
                 attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
                 if attempt == MAX_ATTEMPTS:
                     _log_guardrail_rejection(
                         task, attempt, "no_emissive_change", {}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
                     shutil.copyfile(result_shot.path, latest_dir / "result.png")
@@ -1062,20 +1205,22 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     f"bounce_intensity on a GI-enabled scene (current KEY bounce_intensity(s)="
                     f"{key_bounce_intensities or 'none'}) — rejected before judge call"
                 )
+                guardrail_firings.append("no_bounce_intensity_change")
                 feedback = (
                     "Your KEY light's real bounce_intensity (verified from real scene state, not your "
                     "own report) is still at or near Unity's inert default — this scene has real-time "
                     "Surface Cache GI active, and a meaningful bounce_intensity on your KEY is now a "
                     "hard requirement here, not optional. With GI live, bounce_intensity is the KEY's "
                     "real dominance lever, not direct intensity — see your instructions' INTENSITY VS "
-                    "BOUNCE_INTENSITY guidance (direct ~1.0-2.5, bounce_intensity ~11, confirmed "
-                    "non-monotonic via real A/B testing on this scene). You MUST call "
+                    "BOUNCE_INTENSITY guidance (direct ~1.0-2.5, bounce_intensity ~5-8x as a starting "
+                    "point per real settled A/B testing on this scene, not a hard target). You MUST call "
                     "set_light_properties with a real bounce_intensity change on your KEY light."
                 )
                 attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
                 if attempt == MAX_ATTEMPTS:
                     _log_guardrail_rejection(
                         task, attempt, "no_bounce_intensity_change", {"key_bounce_intensities": key_bounce_intensities}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
                     shutil.copyfile(result_shot.path, latest_dir / "result.png")
@@ -1109,6 +1254,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     f"(claimed KEY id(s)={claimed_key_ids or 'none'}, none resolve to a real light "
                     "this attempt) — skipping judge call"
                 )
+                guardrail_firings.append("no_real_key_light")
                 feedback = (
                     f"You claimed KEY role(s) for {claimed_key_ids or 'nothing'}, but none of those "
                     "resolve to a REAL light that actually exists in the scene right now (verified "
@@ -1122,6 +1268,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 if attempt == MAX_ATTEMPTS:
                     _log_guardrail_rejection(
                         task, attempt, "no_real_key_light", {"claimed_key_ids": claimed_key_ids}, case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
                     shutil.copyfile(result_shot.path, latest_dir / "result.png")
@@ -1146,6 +1293,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     f"(mean_brightness={visibility.mean_brightness}/255, "
                     f"pct_near_black={visibility.pct_near_black}%) — skipping judge call"
                 )
+                guardrail_firings.append("visibility")
                 feedback = (
                     f"Your last change made the scene nearly completely black/unreadable "
                     f"(mean brightness {visibility.mean_brightness}/255, "
@@ -1161,6 +1309,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         task, attempt, "visibility",
                         {"mean_brightness": visibility.mean_brightness, "pct_near_black": visibility.pct_near_black},
                         case_name, run_started_at,
+                        all_firings=guardrail_firings,
                     )
                     # Save the EXACT frame the guardrail just scored (not a
                     # fresh re-capture — 2026-11-25 fix, see judge.py docstring).
@@ -1193,6 +1342,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         f"spread={contrast.spread}, spread_floor={CONTRAST_SPREAD_FLOOR}, "
                         f"p10_ceiling={P10_CEILING}) — skipping judge call"
                     )
+                    guardrail_firings.append("contrast")
                     if not spread_ok:
                         feedback = (
                             f"Your last change produced a frame with brightness spread={contrast.spread} "
@@ -1220,6 +1370,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                             task, attempt, "contrast",
                             {"p10": contrast.p10, "p90": contrast.p90, "spread": contrast.spread},
                             case_name, run_started_at,
+                            all_firings=guardrail_firings,
                         )
                         shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                         shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1264,6 +1415,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                 f"baseline brightness (p90={contrast.p90} < required {required_p90:.1f}, "
                                 f"baseline_p90={baseline_brightness.p90}) — skipping judge call"
                             )
+                            guardrail_firings.append("key_light_p90_lift")
                             feedback = (
                                 f"Your last change has real spread/darkness (p10={contrast.p10}, "
                                 f"spread={contrast.spread}), but its BRIGHT zone (p90={contrast.p90}/255) "
@@ -1282,6 +1434,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     task, attempt, "key_light_p90_lift",
                                     {"p90": contrast.p90, "baseline_p90": baseline_brightness.p90, "required_p90": required_p90},
                                     case_name, run_started_at,
+                                    all_firings=guardrail_firings,
                                 )
                                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1317,35 +1470,46 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     bounds_label = "room (camera view)" if view_bounds is not None else "scene (whole-scene fallback)"
 
                     if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
-                        # 2026-11-30, Eran's call (found live, a real self-report mismatch): an
-                        # attempt named its light "Horror_Key_Directional" and described it as
-                        # directional in its own reasoning, but get_light_properties' real
-                        # light_type field (added specifically because of this bug — it never
-                        # existed before) showed it was actually created as a Spot (create_light
-                        # defaults to "Point" unless light_type is explicitly passed, and the
-                        # model never actually passed light_type="Directional"). Hard-reject
-                        # before wasting a judge call, same "verify, don't trust the name/
-                        # reasoning" principle as every other guardrail in this file.
+                        # 2026-12-02, Eran's call: REVERTED back to requiring Spot/Point, not
+                        # Directional. The 2026-11-30 pivot to force Directional here (reasoning:
+                        # camera-angle independence) created an undocumented structural
+                        # contradiction with the guardrail right below this one
+                        # (horror_key_range_too_large, the "contained pool" check): a Directional
+                        # light has NO range/falloff at all (parallel rays, uniform in-direction
+                        # illumination), so that guardrail explicitly SKIPS Directional lights —
+                        # meaning horror's key could never form a pool once forced Directional,
+                        # which is exactly the "void framing" shape horror's own archetype split
+                        # (2026-11-29) was built around. Score history confirms this was a real
+                        # regression, not a wash: horror hit 8/10 under the old Spot/Point
+                        # void-framing key, then plateaued at 5-6/10 across every run since the
+                        # Directional pivot, with the judge repeatedly complaining the key reads
+                        # "too pool-like and under-shaped" / "lacks falloff" — the literal
+                        # physical property Directional removes. Directional stays the correct
+                        # default for NATURALISTIC/RESTRAINED/EXPANSIVE/SOFT_AMBIENT (full-room,
+                        # camera-angle-independent base light); horror specifically wants a small,
+                        # camera-angle-dependent pool, which is what Spot/Point exist for.
                         wrong_type = [
                             (a.instance_id, real_type)
                             for a in key_assignments
-                            if (real_type := get_light_properties(a.instance_id).light_type) != "Directional"
+                            if (real_type := get_light_properties(a.instance_id).light_type) not in ("Spot", "Point")
                         ]
                         if wrong_type:
                             print(
                                 f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR KEY light_type "
-                                f"must be Directional, not what it actually is ({wrong_type}) — "
-                                "skipping judge call"
+                                f"must be Spot or Point (for a real contained pool), not what it actually "
+                                f"is ({wrong_type}) — skipping judge call"
                             )
+                            guardrail_firings.append("horror_key_not_directional")
                             feedback = (
                                 f"Your claimed KEY light(s) {[u[0] for u in wrong_type]} are actually "
                                 f"light_type={[u[1] for u in wrong_type]} in Unity (verified via "
                                 "get_light_properties, not your own description) — horror's KEY must be "
-                                "a real Directional light now (see the LIGHT_TYPE guidance above), not a "
-                                "Spot/Point you merely named or described as directional. Pass "
-                                "light_type='Directional' explicitly to create_light — it defaults to "
-                                "'Point' if you don't, regardless of what you name the light or say in "
-                                "your reasoning."
+                                "a real Spot or Point light (see the LIGHT_TYPE guidance above), not "
+                                "Directional. Horror's whole mood is a SMALL, CONTAINED pool of light "
+                                "surrounded by real darkness — a Directional light has no range/falloff "
+                                "at all (parallel rays, same intensity at any distance), so it can never "
+                                "form a pool no matter how you tune it. Pass light_type='Spot' or "
+                                "'Point' explicitly to create_light."
                             )
                             attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
                             if attempt == MAX_ATTEMPTS:
@@ -1353,6 +1517,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     task, attempt, "horror_key_not_directional",
                                     {"wrong_type": wrong_type},
                                     case_name, run_started_at,
+                                    all_firings=guardrail_firings,
                                 )
                                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1393,6 +1558,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                 f"{HORROR_RANGE_DIAGONAL_FRACTION_CEILING * 100:.0f}% of {bounds_label} "
                                 f"diagonal {required_diagonal:.1f}) — skipping judge call"
                             )
+                            guardrail_firings.append("horror_key_range_too_large")
                             feedback = (
                                 f"Your claimed KEY light(s) {[u[0] for u in oversized]} have range(s) "
                                 f"{[u[1] for u in oversized]}, but horror's key must stay a SMALL, contained "
@@ -1410,6 +1576,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     {"oversized": oversized, "ceiling_range": ceiling_range, "diagonal": required_diagonal,
                                      "scope": "camera_view" if view_bounds is not None else "whole_scene_fallback"},
                                     case_name, run_started_at,
+                                    all_firings=guardrail_firings,
                                 )
                                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1443,6 +1610,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                 f"{RANGE_DIAGONAL_FRACTION_FLOOR * 100:.0f}% of {bounds_label} diagonal {required_diagonal:.1f}) "
                                 "— skipping judge call"
                             )
+                            guardrail_firings.append("key_light_range_too_small")
                             feedback = (
                                 f"Your claimed KEY light(s) {[u[0] for u in undersized]} have range(s) "
                                 f"{[u[1] for u in undersized]}, but the room's diagonal is "
@@ -1462,6 +1630,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     {"undersized": undersized, "required_range": required_range, "diagonal": required_diagonal,
                                      "scope": "camera_view" if view_bounds is not None else "whole_scene_fallback"},
                                     case_name, run_started_at,
+                                    all_firings=guardrail_firings,
                                 )
                                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1509,6 +1678,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                 f"competing with key ({competing_rims}, need <= {rim_ceiling:.1f} = "
                                 f"35% of key intensity {max_key_intensity:.1f}) — skipping judge call"
                             )
+                            guardrail_firings.append("horror_rim_competing_with_key")
                             feedback = (
                                 f"Your claimed RIM light(s) {[c[0] for c in competing_rims]} have "
                                 f"intensity {[c[1] for c in competing_rims]}, but the key's real "
@@ -1526,6 +1696,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                                     task, attempt, "horror_rim_competing_with_key",
                                     {"competing_rims": competing_rims, "rim_ceiling": rim_ceiling, "max_key_intensity": max_key_intensity},
                                     case_name, run_started_at,
+                                    all_firings=guardrail_firings,
                                 )
                                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1572,6 +1743,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} HORROR grading stack exceeds "
                         f"post-GI ceilings ({grading_violations}) — skipping judge call"
                     )
+                    guardrail_firings.append("horror_grading_exceeds_post_gi_ceiling")
                     feedback = (
                         f"Your current grading/ambient values exceed HORROR's post-GI ceilings: "
                         f"{grading_violations}. This scene now runs real-time GI (Surface Cache GI) — "
@@ -1587,6 +1759,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                             task, attempt, "horror_grading_exceeds_post_gi_ceiling",
                             {"violations": grading_violations},
                             case_name, run_started_at,
+                            all_firings=guardrail_firings,
                         )
                         shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                         shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1631,6 +1804,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         f"is too dim to read as dominant ({dim_keys}, need >= {KEY_EFFECTIVE_BRIGHTNESS_FLOOR:.2f}) "
                         "— skipping judge call"
                     )
+                    guardrail_firings.append("horror_key_color_value_too_dim")
                     feedback = (
                         f"Your KEY light(s) {[d[0] for d in dim_keys]} have intensity={[d[1] for d in dim_keys]}, "
                         f"color brightest channel={[d[2] for d in dim_keys]}, bounce_intensity={[d[3] for d in dim_keys]} "
@@ -1647,6 +1821,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                             task, attempt, "horror_key_color_value_too_dim",
                             {"dim_keys": dim_keys, "floor": KEY_EFFECTIVE_BRIGHTNESS_FLOOR},
                             case_name, run_started_at,
+                            all_firings=guardrail_firings,
                         )
                         shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                         shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
@@ -1677,7 +1852,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # (a) WHY the agent made this attempt's choices (only had the
             # raw diff, not the agent's own reasoning) and (b) whether its
             # OWN prior recommendations actually landed. Both closed here
-            # without reopening the score-memory risk: decision.reasoning
+            # without reopening the score-memory risk: decision.atmosphere_plan.reasoning
             # (this attempt's stated intent) and
             # decision.judge_feedback_acknowledgments (what the agent says
             # it did about the judge's LAST recommendations, already
@@ -1706,6 +1881,14 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 f"{max(key_shadow_targets):.2f}" if key_shadow_targets
                 else "n/a (no KEY light assigned a shadow_strength target this attempt)"
             )
+            key_brightness_targets = [
+                a.target_effective_brightness for a in decision.light_role_assignments
+                if a.role == LightRole.KEY and a.target_effective_brightness is not None
+            ]
+            target_effective_brightness_text = (
+                f"{max(key_brightness_targets):.2f}" if key_brightness_targets
+                else "n/a (no KEY light assigned a target_effective_brightness this attempt)"
+            )
             judge_scene_state = (
                 f"Agent's committed plan: archetype={decision.mood_breakdown.strategy_archetype.value}, "
                 f"requires_high_contrast={decision.mood_breakdown.requires_high_contrast}, "
@@ -1715,8 +1898,12 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 f"target_shadow_strength={target_shadow_strength_text} "
                 "(the KEY light's shadow_strength it committed to — compare against the real shadow_type/"
                 "shadow_strength in the light state below; shadow is a co-equal success factor with key "
-                "dominance, not a secondary detail, weigh it accordingly in your critique)\n\n"
-                f"Agent's stated reasoning for THIS attempt (its own intent, not your verdict):\n{decision.reasoning}\n\n"
+                "dominance, not a secondary detail, weigh it accordingly in your critique), "
+                f"target_effective_brightness={target_effective_brightness_text} "
+                "(the KEY light's committed intensity*color*bounce_intensity dominance number — compare "
+                "against the real light state below; if the real number is clearly lower than this target, "
+                "that's the agent under-delivering on its own stated intent, call it out specifically)\n\n"
+                f"Agent's stated atmosphere reasoning for THIS attempt (its own intent, not your verdict):\n{decision.atmosphere_plan.reasoning}\n\n"
                 f"How the agent says it addressed YOUR LAST recommendations (verified against the real "
                 f"scene diff by code, not taken on faith):\n{ack_text}\n\n"
                 f"Role assignments (the agent's claim):\n{role_json}\n\n"
@@ -1751,8 +1938,19 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                 lever_label = r.lever.value if r.lever is not None else f"role->{r.suggested_role.value if r.suggested_role else '?'}"
                 print(f"  [judge rec] {r.light_id or 'scene-wide'}: {lever_label} | {r.direction} | {r.reason}")
 
+            # 2026-12-02, Eran's call: direct judge->agent rotation wiring. Reset
+            # each judge call (only binds the NEXT attempt, same scope as
+            # judge_feedback_acknowledgments) — populated from THIS judge's own
+            # recommended_levers, not the agent's self-report.
+            key_rotation_fix_pending.clear()
+            for r in judgement.recommended_levers:
+                if r.lever == Lever.ROTATION and r.light_id:
+                    key_rotation_fix_pending.add(r.light_id)
+            if key_rotation_fix_pending:
+                print(f"  [rotation-fix-pending] {sorted(key_rotation_fix_pending)} must really change aim next attempt")
+
             if passed:
-                _log_result(task, attempt, True, judgement, case_name, run_started_at)
+                _log_result(task, attempt, True, judgement, case_name, run_started_at, guardrail_firings)
                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
                 print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")
@@ -1764,6 +1962,24 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # (2026-11-27: direction-only lever/role suggestions grounded
             # in the real scene state we just handed it), not a flattened
             # recap string.
+            #
+            # 2026-12-02, Eran's call: ROTATION recs specifically get pulled
+            # out and surfaced as a single top-priority line, not buried as
+            # one bullet among 3-4 others. Research backing this (RealInstruct/
+            # DECRIM-style multi-constraint-compliance findings): compliance
+            # drops as the number of live constraints in one instruction rises,
+            # and models default to satisfying whichever is easiest — exactly
+            # our symptom, the judge asks for rotation, the agent "fixes"
+            # intensity/color instead because it's the cheaper lever. This is
+            # a prompt-formatting fix only, no new field, no extra LLM call.
+            rotation_recs = [r for r in judgement.recommended_levers if r.lever == Lever.ROTATION]
+            other_recs = [r for r in judgement.recommended_levers if r.lever != Lever.ROTATION]
+            must_fix_text = (
+                "\n\nMUST_FIX (top priority this attempt, verified by a real raycast check afterward — "
+                "address this even if you also act on recommendations below):\n"
+                + "\n".join(f"- {r.light_id or 'scene-wide'}: {r.direction} | why: {r.reason}" for r in rotation_recs)
+                if rotation_recs else ""
+            )
             recommendations_text = "\n".join(
                 f"- {r.light_id or 'scene-wide'}: "
                 + (
@@ -1772,7 +1988,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     else f"reassign role -> {r.suggested_role.value if r.suggested_role is not None else 'unspecified'}"
                 )
                 + f" | direction={r.direction} | why: {r.reason}"
-                for r in judgement.recommended_levers
+                for r in other_recs
             ) or "(none given)"
             attempt_history.append(
                 {
@@ -1781,15 +1997,16 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         {
                             "type": "input_text",
                             "text": (
-                                f"JUDGE FEEDBACK:\nScore: {judgement.mood_match_score}/10\n{judgement.reasoning}\n\n"
-                                f"JUDGE'S RECOMMENDED LEVERS (direction only, you decide magnitude):\n{recommendations_text}"
+                                f"JUDGE FEEDBACK:\nScore: {judgement.mood_match_score}/10\n{judgement.reasoning}"
+                                f"{must_fix_text}\n\n"
+                                f"OTHER RECOMMENDED LEVERS (direction only, you decide magnitude):\n{recommendations_text}"
                             ),
                         }
                     ],
                 }
             )
             if attempt == MAX_ATTEMPTS:
-                _log_result(task, attempt, False, judgement, case_name, run_started_at)
+                _log_result(task, attempt, False, judgement, case_name, run_started_at, guardrail_firings)
                 shutil.copyfile(post_attempt_capture.path, shot_dir / "result.png")
                 shutil.copyfile(post_attempt_capture.path, latest_dir / "result.png")
                 print(f"[screenshot] result saved: {post_attempt_capture.path} (+ latest/)")

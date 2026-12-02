@@ -197,7 +197,44 @@ class LightRoleAssignment(BaseModel):
         "with key dominance, not a cosmetic afterthought. Rough guide: 0.3-0.5 for soft/airy/high-key "
         "moods (soft_ambient), 0.6-0.7 for medium-contrast, 0.8-1.0 for dramatic/horror/noir/thriller."
     )
-
+    target_effective_brightness: float | None = Field(
+        default=None,
+        description="REQUIRED when role=KEY, omit/None for every other role. 2026-12-02, Eran's call: "
+        "shadow_strength already has a committed-number-before-tool-calls field; direct intensity and "
+        "bounce_intensity never did, left purely to prose + tool-call values, and kept landing right at "
+        "the top of whatever range an instructions example last showed (e.g. bounce_intensity=8.0 twice "
+        "in a row, the exact ceiling of a 'start around 5-8x' example, even when judge feedback said the "
+        "key was still too polite/under-dominant). This field closes that gap the same way shadow_strength "
+        "already did: commit to a real number BEFORE tool calls, using the same formula the "
+        "no-longer-reliable guardrail check uses — intensity * max(color_r, color_g, color_b) * "
+        "max(bounce_intensity, 1.0). There is NO fixed ceiling on this number — any numeric example in "
+        "your instructions is a value that was tested, not a cap. If a prior attempt's judge feedback said "
+        "the key read as dim/polite/not-dominant-enough, this number must be noticeably higher than "
+        "last attempt's, not just 'the same number with different intensity/bounce_intensity split'. "
+        "WORKED EXAMPLE (2026-12-02, Eran's call — added after the model committed 1.52 while its real "
+        "light ended up at 11.97, it had silently dropped bounce_intensity from its own mental math): "
+        "intensity=1.9, color=(0.20, 0.80, 0.90) so color_max=0.90, bounce_intensity=7.0 -> "
+        "target_effective_brightness = 1.9 * 0.90 * 7.0 = 11.97, NOT 1.9 * 0.90 = 1.71. All three terms "
+        "multiply together, bounce_intensity is not optional in this calculation even though it's the "
+        "newest lever — do the multiplication explicitly, don't approximate it from intensity*color alone."
+    )
+    aim_at_instance_id: str | None = Field(
+        default=None,
+        description="REQUIRED when role=KEY, omit/None for every other role. 2026-12-02, Eran's call: "
+        "rotation is tracked in your per-attempt lever accounting, but kept getting a 'not needed' note "
+        "every attempt while the light's rotation never changed past whatever create_light's initial "
+        "placement happened to produce — the accounting checkbox alone wasn't forcing real action, same "
+        "gap shadow_strength/target_effective_brightness already closed for their own levers. State the "
+        "instance_id of the scene object this KEY light is actually aimed at (use aim_light_at to make "
+        "this real, not just a claim — your stated target here gets cross-checked against the light's "
+        "REAL rotation afterward, a mismatch here is the exact kind of self-report-vs-reality gap this "
+        "whole project verifies everywhere else). Pick whichever object the KEY should be shaping/raking "
+        "across (per your atmosphere/camera reasoning), not necessarily the single 'most important' prop. "
+        "WARNING (2026-12-02, found live): if your KEY is Directional, moving its POSITION toward this "
+        "object does NOT aim it there — Directional lights have no position-dependent illumination, only "
+        "rotation matters. Call aim_light_at (or set a real rotation) to actually change what it's aimed "
+        "at; a position change alone will leave this field's claim false."
+    )
 
 class JudgeFeedbackAcknowledgment(BaseModel):
     """2026-11-27, Eran's call — direct fix for the suspected agent<->judge
@@ -254,6 +291,13 @@ class EmissiveAdjustment(BaseModel):
 
     instance_id: str = Field(description="The object's instance_id from the SCENE EMISSIVE OBJECTS list.")
     material_index: int = Field(description="Matches the material_index you passed to set_emissive_properties.")
+    in_camera_view: bool = Field(
+        description="Is this object tagged [IN VIEW] in your scene context right now? A PRACTICAL glow the "
+        "camera can't currently see contributes nothing to what's being judged — cross-reference the "
+        "SCENE EMISSIVE OBJECTS list's own [IN VIEW]/[off-camera] tag before picking a target, don't guess. "
+        "An [off-camera] target is only defensible if its light SPILLS into frame (explain that spill "
+        "concretely in reasoning below), not just 'it exists in the scene'."
+    )
     reasoning: str = Field(
         description="Why this object, and why this color/intensity — e.g. 'the arcade screen is the only "
         "still-powered thing in a dead room, a cold cyan glow at high intensity reads as an unsettling detail', "
@@ -261,11 +305,51 @@ class EmissiveAdjustment(BaseModel):
     )
 
 
+class AtmospherePlan(BaseModel):
+    """2026-12-02, Eran's call — direct response to a live finding: the
+    agent kept editing an emissive prop whose glow wasn't visible in the
+    actual camera view at all (satisfied the no_emissive_change guardrail's
+    letter, not its intent), while a brightly-lit baked-in prop the camera
+    WAS looking at got no credit because the agent never reasoned about it.
+    Root cause: the schema let the agent plan light placement BEFORE it had
+    committed to what the scene's own self-illuminating/atmosphere baseline
+    even was.
+
+    Field order fix, same mechanism as everywhere else in this schema
+    (field order IS generation order): this is now filled BEFORE
+    light_role_assignments, not after. The agent commits to "what is this
+    room's atmosphere before I add a single light" — what's already glowing
+    and worth using vs. ignoring, what grading/fog intent this attempt is
+    going for — and THEN plans lights against that committed baseline,
+    instead of planning lights and atmosphere as two disconnected
+    afterthoughts in arbitrary order."""
+
+    reasoning: str = Field(
+        description="Your overall atmosphere plan for this attempt, BEFORE any light role planning: what "
+        "self-illuminating props (if any) are worth using and why, what grading/fog/vignette direction this "
+        "mood needs and why, and how that baseline should shape what the lights you add next need to do. "
+        "Concrete and specific — name real levers/objects, not a restatement of the mood."
+    )
+    emissive_adjustments: list[EmissiveAdjustment] = Field(
+        default_factory=list,
+        description="EVERY object whose emission you touched this attempt via set_emissive_properties — empty "
+        "list is correct and expected if you didn't use any (not every mood needs this). Each entry makes your "
+        "choice checkable, same pattern as light_role_assignments.",
+    )
+
+
 class LightingDecision(BaseModel):
     """Structured final output. Field order is generation order: commit
-    to mood_breakdown, engage with last round's judge feedback, THEN
-    reason about what to change, THEN account for every light/lever
-    touched."""
+    to mood_breakdown, engage with last round's judge feedback, read the
+    camera, THEN commit to an atmosphere plan (what's already glowing,
+    what grading this mood needs) BEFORE planning lights against that
+    baseline, THEN account for every lever touched. There is deliberately
+    no standalone top-level `reasoning` field (removed 2026-12-02) — every
+    sub-model that makes a real decision already carries its OWN scoped
+    reasoning right next to that decision (atmosphere_plan.reasoning,
+    camera_awareness.reasoning, each light_role_assignments[].reasoning),
+    which this project has consistently found more load-bearing than one
+    vague global field disconnected from either domain."""
 
     # changes_summary field REMOVED (2026-11-29, Eran's call): it was the one field in this schema
     # never cross-checked against anything, and main.py's attempt_history already places the VERIFIED
@@ -280,18 +364,23 @@ class LightingDecision(BaseModel):
         "— this is what proves you understood the feedback, not just read it.",
     )
     camera_awareness: CameraAwareness = Field(
-        description="Your read of the MAIN CAMERA block, filled BEFORE light_role_assignments — it should "
-        "inform where you place lights and how far their range reaches, not be an afterthought."
+        description="Your read of the MAIN CAMERA block, filled BEFORE atmosphere_plan and light_role_assignments "
+        "— it should inform both your grading/vignette/fog choices AND where you place lights, not be an afterthought."
     )
-    reasoning: str = Field(description="Given the mood_breakdown, the current scene state, and any previous attempt's score/feedback, explain what you are about to change and why. Write this BEFORE making tool calls. Be concrete: name the specific lever/light and the specific value or direction, not a restatement of the mood.")
+    atmosphere_plan: AtmospherePlan = Field(
+        description="Commit to the room's atmosphere (what's glowing, what grading this mood needs) BEFORE "
+        "planning any light's role — see AtmospherePlan's own docstring for why this is filled before, not after, "
+        "light_role_assignments."
+    )
     light_role_assignments: list[LightRoleAssignment] = Field(
         description="EVERY light YOU created (this attempt or a previous attempt this case) via create_light/"
         "create_light_near — NOT the scene's original lights, which are disabled wholesale and no longer "
         "need individual accounting. Each gets a LightRole with real reasoning (and shadow_strength if "
-        "role=KEY). This is your studio-lighting plan, made explicit: decide which of YOUR lights is doing "
-        "the KEY's work, which is FILL, which is RIM, which is a PRACTICAL prop glow, which (if any) you're "
-        "abandoning. Plan this BEFORE making tool calls, same as reasoning — it should drive what you "
-        "actually do with each light, not describe it after the fact."
+        "role=KEY). This is your studio-lighting plan, made explicit, planned AGAINST the atmosphere_plan "
+        "you just committed to above: decide which of YOUR lights is doing the KEY's work, which is FILL, "
+        "which is RIM, which is a PRACTICAL prop glow, which (if any) you're abandoning. Plan this BEFORE "
+        "making tool calls, same as atmosphere_plan — it should drive what you actually do with each light, "
+        "not describe it after the fact."
     )
     lever_accounting: list[LeverUsage] = Field(
         description="EVERY lever in the Lever enum, every attempt, each marked changed=True/False with a real "
@@ -299,12 +388,6 @@ class LightingDecision(BaseModel):
         "falloff + skybox together) is the normal expected move, not an edge case. If a prior attempt's "
         "feedback said to try something different, this is where that actually has to show up as changed=True "
         "on a NEW lever, not just a reworded reason for skipping it again."
-    )
-    emissive_adjustments: list[EmissiveAdjustment] = Field(
-        default_factory=list,
-        description="EVERY object whose emission you touched this attempt via set_emissive_properties — empty "
-        "list is correct and expected if you didn't use any (not every mood needs this). Each entry makes your "
-        "choice checkable, same pattern as light_role_assignments.",
     )
 
 
@@ -381,7 +464,19 @@ agent = Agent(
         "just not what the KEY role does anymore. CONTAINED DOES NOT MEAN "
         "WEAK: whichever role is carrying real intensity should stay near-"
         "full brightness, a dim, timid light reads as underlit, not "
-        "haunted. RANGE VS FOCUS_DISTANCE (now a FILL/accent-light concern, "
+        "haunted. POSITION VS ROTATION (2026-12-02, found live: an attempt "
+        "told to fix its key's aim/rake angle instead moved the light's "
+        "POSITION toward the target object, rotation never changed, so the "
+        "real aim never changed either): for a Directional light, position "
+        "has effectively NO effect on what it illuminates — it's parallel "
+        "rays cast in one direction, not a point source radiating outward "
+        "from where it sits. ONLY rotation determines what it rakes across. "
+        "Moving a Directional's position does NOT fix an aim/rake complaint, "
+        "no matter how directly you move it toward the subject — use "
+        "aim_light_at (or a real rotation change) every time the judge or "
+        "your own plan calls for a different aim, not set_object_transform's "
+        "position fields. RANGE VS FOCUS_DISTANCE (now a FILL/accent-light "
+        "concern, "
         "not the KEY's, since Directional has no range): check the MAIN "
         "CAMERA block's focus_distance above. A Spot/Point accent whose "
         "range barely exceeds focus_distance means its falloff sphere "
@@ -391,39 +486,41 @@ agent = Agent(
         "below (up to 45% of the diagonal — a generous backstop against "
         "literally flooding the whole room, not the tool you use to make "
         "an accent feel 'contained', that's spot_angle's job). INTENSITY "
-        "VS BOUNCE_INTENSITY (2026-11-30, REWRITTEN — this scene now runs "
-        "real-time GI (Surface Cache GI), which changes the correct "
-        "recipe completely): do NOT push the KEY's direct intensity hard "
-        "like other high-contrast archetypes do — confirmed live from "
-        "Eran's own working reference, a Directional key at intensity "
-        "~1.68 (well under 2) with bounce_intensity (Unity calls this "
-        "field 'Indirect Multiplier' in the inspector) pushed to ~11x "
-        "produced a properly-shaped, legible room with real floor/wall "
-        "gradient and genuine cast shadows — while every prior attempt "
-        "this session that instead cranked direct intensity to 6-8+ (with "
-        "bounce_intensity left at its 1.0 default) stayed flat and read as "
-        "'isolated emissive props in a dark room'. The lesson: with real "
-        "GI live, bounce_intensity is the KEY's real dominance lever, not "
-        "direct intensity — GI calculates indirect diffuse lighting from "
-        "what the light actually illuminates, and bounce_intensity is the "
-        "multiplier on how much of that the room receives. Target: KEY "
-        "direct intensity roughly 1.0-2.5 (a Directional light this "
-        "bright already reads as a strong source once GI bounces it "
-        "around the room), bounce_intensity around 11x specifically — "
-        "CONFIRMED NON-MONOTONIC via a real live A/B on this Mess Hall "
-        "scene, 2026-11-30: 7x and 15x BOTH scored worse (judge 4/10, "
-        "'isolated glows in an underlit room') than 11x (judge 6/10, "
-        "real room-shaping feedback) — this is a local optimum on THIS "
-        "scene, not just a floor to clear or a range to push toward "
-        "either end. Don't chase the judge's own prose recommendation to "
-        "raise or lower this number without a real A/B check — the same "
-        "live test found the judge's own 'decrease bounce_intensity' "
-        "critique was WRONG when tested (made the score worse, not "
-        "better), so its qualitative reasoning about this specific lever "
-        "is not reliable, only a measured before/after score is. Going "
-        "back to the old 'push intensity hard, leave bounce_intensity "
-        "alone' pattern reproduces the exact flat/isolated-props failure "
-        "this was fixed from. Real shadow_type (hard or soft both valid "
+        "VS BOUNCE_INTENSITY (2026-12-02, REWRITTEN AGAIN — the 11x claim "
+        "below was itself measured on uncorrected data, see this entry's "
+        "history): do NOT push the KEY's direct intensity hard like other "
+        "high-contrast archetypes do — confirmed live from Eran's own "
+        "working reference, a Directional key at intensity ~1.68 (well "
+        "under 2) with bounce_intensity (Unity calls this field 'Indirect "
+        "Multiplier' in the inspector) pushed up produced a properly-"
+        "shaped, legible room with real floor/wall gradient and genuine "
+        "cast shadows — while every prior attempt this session that "
+        "instead cranked direct intensity to 6-8+ (with bounce_intensity "
+        "left at its 1.0 default) stayed flat and read as 'isolated "
+        "emissive props in a dark room'. The lesson holds: with real GI "
+        "live, bounce_intensity is the KEY's real dominance lever, not "
+        "direct intensity. 1.0-2.5 is the range TESTED so far for direct "
+        "intensity, not a ceiling — if judge feedback says the key reads as "
+        "dim/polite/under-dominant, push direct intensity past 2.5 rather "
+        "than assuming it's already maxed out. "
+        "On bounce_intensity ITSELF (2026-12-02, CORRECTED — the previous "
+        "'~11x, confirmed non-monotonic' claim was a measurement artifact: "
+        "it was tested on captures taken before Surface Cache GI had "
+        "converged, a real settle-timing bug since fixed in "
+        "capture_game_view(). Re-tested clean on properly settled "
+        "captures, same scene: bounce=7x scored 6/10 PASS, 11x scored "
+        "5/10, 15x scored 4/10 — MONOTONICALLY DECREASING, not a local "
+        "optimum at 11x at all. 7x is the best value tested SO FAR, not "
+        "necessarily the floor — the trend was still falling at 7x, lower "
+        "values haven't been tested yet. 5-8x is the range TESTED so far, "
+        "NOT a ceiling in either direction — if the judge says the key "
+        "reads as a generalized soft wash, decreasing further is "
+        "well-supported; if the judge says the key is too polite/dim/"
+        "under-dominant (a DIFFERENT complaint from 'soft wash'), push "
+        "bounce_intensity and/or direct intensity HIGHER than whatever "
+        "you used last attempt — do not re-use the same number just "
+        "because an instructions example happened to land there twice. "
+        "Real shadow_type (hard or soft both valid "
         "now — hard for a crisp practical accent, soft is fine for the "
         "main Directional key since its own falloff gradient is already "
         "doing the 'fading visibility' work), shadow_strength 0.6-1.0 "
@@ -572,47 +669,32 @@ agent = Agent(
         "hardness; every other lever is built around it. Must visibly "
         "shape the SPACE around it (real floor/wall falloff gradient, a "
         "real shadow boundary), not just glow at its own position. "
-        "LIGHT_TYPE (2026-11-30, REVISED again — a second manual test plus 5 more "
-        "subagents researching GAME-DEV sources this time, not film, found the "
-        "earlier Spot/Point-for-horror default was itself wrong): DIRECTIONAL is "
-        "now the correct default KEY/base light for HORROR too, not just "
-        "NATURALISTIC/RESTRAINED. Every cited film source (Shining, Conjuring, "
-        "etc.) assumed a FIXED camera composing one shot — a Spot/Point 'void "
-        "framing' pool only reads correctly from that one angle. Real game "
-        "studios converge on the opposite architecture for an explorable, "
-        "free-camera space (Alien: Isolation's own lead artist: 'we regulated "
-        "the darkness, punctuating it with spots or pools of light' — darkness/"
-        "ambient is the BASE, spots are the punctuation, not the reverse; "
-        "Subnautica/SOMA's own engine docs literally say 'directional light with "
-        "sky and ground color should make up the base... lighting'; a GDC 2018 "
-        "level-lighting talk states three-point theory 'assumes you have "
-        "complete control over the camera... but what if the player controls "
-        "the camera?' and prescribes a global/directional base layer FIRST, "
-        "local point/spot accents SECOND). Eran's own manual A/B test confirmed "
-        "this live: switching the horror key from Spot to Directional produced a "
-        "dramatically more coherent result. CONCRETE RULE: KEY = Directional, "
-        "forming the scene's dim, color-consistent base darkness (works "
-        "identically from any camera angle, no range/reach to miscalculate). "
-        "Spot/Point are now ACCENT/DANGER-CUE tools layered on top (a practical "
-        "glow, a monitor, an alarm light) — the wide-spot-angle + high-bounce-"
-        "intensity technique from earlier testing is still valid and good, just "
-        "repositioned: it's what a FILL/RIM practical accent should do now, not "
-        "what the KEY itself needs to be. Spot or Point for RIM/FILL accent "
-        "roles across every archetype, and for KEY only in RESTRAINED/THREAT, "
-        "EXPANSIVE, or SOFT_AMBIENT moods that specifically want a contained, "
-        "single-source pool — a Directional light has NO range at all (parallel "
-        "rays, illuminates everything in that direction regardless of distance), "
-        "so use it when you WANT guaranteed full-space reach (HORROR's new "
-        "default, NATURALISTIC, RESTRAINED/THREAT's broad room-shaping key), and "
-        "reach for Spot/Point specifically when you want a deliberately small, "
-        "camera-angle-dependent pool instead (a practical accent, a prop glow, a "
-        "RIM/FILL detail) — know which one you're choosing and why, don't just "
-        "default to Spot/Point out of habit. Directional is the SAFER, "
-        "often BETTER choice for broad room-filling keys (NATURALISTIC's "
-        "own archetype text already says 'one directional sun-like "
-        "source' — actually pass light_type='Directional' when you mean "
-        "that, don't just describe it in reasoning) and for "
-        "RESTRAINED/THREAT keys that want guaranteed full-room reach — a "
+        "LIGHT_TYPE (2026-12-02, REVISED again — reverted the 2026-11-30 Directional pivot for "
+        "HORROR specifically after it caused a real, data-confirmed regression; kept Directional "
+        "for the other archetypes it legitimately helps): HORROR's KEY must be Spot or Point, "
+        "forming a SMALL, CONTAINED pool of light with real darkness around it (the 'void framing' "
+        "convention — Dead Space, Silent Hill, Alien: Isolation's own art director: 'we regulated "
+        "the darkness, punctuating it with spots or pools of light'). A Directional light has NO "
+        "range/falloff AT ALL (parallel rays, identical intensity at any distance) — it structurally "
+        "CANNOT form a pool no matter how it's tuned, which is exactly why forcing it onto HORROR's "
+        "KEY plateaued the score at 5-6/10 with the judge repeatedly calling the key 'pool-like' "
+        "with 'no real falloff' — the literal property Directional removes. NATURALISTIC and "
+        "RESTRAINED/THREAT's broad room-shaping key still correctly default to DIRECTIONAL — those "
+        "moods genuinely want guaranteed full-room reach from any camera angle (NATURALISTIC's own "
+        "archetype text already says 'one directional sun-like source'), which a free-camera space "
+        "benefits from (Subnautica/SOMA's own engine docs: 'directional light with sky and ground "
+        "color should make up the base... lighting'). The two conventions are not in conflict once "
+        "you separate them by what each archetype actually wants: a broad, camera-angle-independent "
+        "BASE (Directional) vs. a small, deliberately contained, camera-angle-dependent POOL "
+        "(Spot/Point) — HORROR specifically wants the pool, not the base. CONCRETE RULE: KEY = "
+        "Spot/Point for HORROR, RESTRAINED/THREAT, EXPANSIVE, or SOFT_AMBIENT (contained, "
+        "single-source pool moods); KEY = Directional for NATURALISTIC and other broad-coverage "
+        "moods. Spot/Point are ALSO the correct choice for RIM/FILL accent roles across every "
+        "archetype, including the archetypes whose KEY is Directional (a practical glow, a monitor, "
+        "an alarm light layered on top of a Directional base) — the wide-spot-angle + "
+        "high-bounce-intensity technique from earlier testing is still valid and good there. "
+        "Directional is the SAFER, often BETTER choice for broad room-filling keys and for "
+        "RESTRAINED/THREAT keys that specifically want guaranteed full-room reach — a "
         "Directional key can never suffer the 'aimed right but too far "
         "away, zero real light reaches the subject' failure a "
         "Spot/Point can, because it has no reach limit to miscalculate. "
