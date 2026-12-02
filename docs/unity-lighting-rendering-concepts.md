@@ -248,3 +248,193 @@ Physical Camera is on with implausible exposure values for the scene,
 it's a lighting/grading calibration problem just because that's what
 the agent's own levers control — the camera itself is a real, silent
 failure point this product has never had a tool or guardrail for.
+
+## Surface Cache Global Illumination (SCGI) — real-time indirect lighting
+
+Captured 2026-12-02 from a live discussion with Eran, working through
+the concept and the full project-settings/scene-settings tree for
+SCGI, Unity 6.7 Beta's new real-time GI system for URP. Written as a
+technical-artist reference, not a build log — see
+`docs/mood-test-results.md`'s "SCGI properly wired..." section for the
+actual bugs found/fixed and the live A/B test results.
+
+### The problem SCGI solves
+
+Normal real-time lighting only computes **direct light**: a light hits
+a surface, that surface gets lit, done. Anything not directly facing a
+light source stays dark, even sitting right next to a brightly lit
+wall. **Indirect/bounced light** is light that hits a surface and then
+bounces onto nearby surfaces (a red wall tinting the floor beside it,
+a lamp softly lighting the whole corner it sits in, not just the one
+spot the beam hits) — it's what makes a space read as one physically
+connected room instead of disconnected spotlit patches.
+
+Before SCGI, URP had three ways to approximate this, none of them
+real-time:
+
+- **Baked lightmaps** — offline precompute (minutes to hours), locked
+  in once baked; move a light or object after and the bounce light is
+  simply wrong until a re-bake. Only usable once a scene's lighting is
+  basically final, not during live iteration.
+- **Ambient / flat fill light** — a cheap, directionless brightness
+  floor. Not real bounced light at all, just "make shadows less
+  black."
+- **Light Probes / Adaptive Probe Volumes** — a middle ground: bakes
+  indirect lighting into a sparse grid of sample points so moving
+  OBJECTS can pick up roughly-correct bounce light as they move
+  through the scene, but the light SOURCES and static geometry still
+  need a re-bake if they change.
+
+All three share the same core gap: none of them compute bounce light
+live, in response to a light changing right now. **SCGI is the first
+real-time option** — no bake step, reacts the instant a light's
+intensity/color/position/the skybox changes, by tracing rays from
+surfaces to see what light they'd actually catch from their
+surroundings, every frame.
+
+### Project-settings tree — what controls what
+
+Four separate requirements, each solving a different technical
+problem, confirmed via Unity's own official docs
+(`docs.unity.com/.../surface-cache-gi/set-up`,
+`.../surface-cache-gi/tune`):
+
+1. **Static Batching: OFF (project-wide, Player settings).** Static
+   Batching merges multiple objects' meshes into one combined mesh to
+   cut draw calls (a performance trick) — the side effect is it
+   destroys each object's individual mesh boundaries, leaving one
+   blob with no "this triangle belongs to this object" information.
+   SCGI's ray tracer needs the opposite: real, standalone per-object
+   geometry to trace against and compute bounce off of correctly. The
+   two are structurally incompatible, not just a performance tradeoff.
+2. **Default Mesh Buffer Target = Raw (Project Settings → Graphics →
+   Mesh Settings).** Ray tracing runs via compute shaders, which can
+   only read mesh data if it's exposed in a specific raw, readable
+   buffer format. By default Unity only gives this to meshes that
+   already need it for some other reason (skinned/animated meshes,
+   etc) — everything else is optimized in a format the ray tracer
+   can't read at all. `Raw` forces every mesh in the project to expose
+   this buffer, so SCGI can trace against anything in the scene, not a
+   lucky subset. Skip this and GI silently computes to zero, no error
+   logged.
+3. **Renderer Feature added to the URP Renderer asset (e.g.
+   `PC_Renderer.asset`).** See "The render pipeline tree" below — this
+   is the "install the capability into the pipeline" step. Project/
+   renderer-wide, not per-scene.
+4. **Volume Override added to the scene's Global Volume.** The
+   opposite of #3: not "does the capability exist" but "is it turned
+   on and configured FOR THIS SCENE, and how" (Size, Sample Count,
+   Intensity, etc all live here). Without this, the Renderer Feature
+   is installed but idling with no instructions — exactly the real bug
+   found on this project's Mess Hall scene: the Renderer Feature was
+   active the whole time, but the scene's Volume had zero SCGI
+   override, so GI never actually ran there despite "looking" set up.
+
+### The render pipeline tree
+
+Two genuinely separate, parallel systems, easy to conflate:
+
+```
+PC_RPAsset (Universal Render Pipeline Asset)
+  — the top-level pipeline config: quality tier, which Renderer(s)
+    to use, global lighting/shadow/HDR/render-scale settings.
+  — "which recipe book am I using."
+  — PROJECT-WIDE. Tweak only for genuine optimization/target-device
+    decisions (e.g. a separate Mobile_RPAsset vs PC_RPAsset with
+    different quality tiers) — not per scene, not per mood.
+    │
+    └── PC_Renderer (Universal Renderer Data)
+          — ONE specific recipe: the actual ordered sequence of
+            rendering passes (opaque → transparent → post-processing
+            → ...), the Rendering Path (Forward+), and the plug-in
+            slots for extra passes: Renderer Features.
+          — "the instructions for how to actually draw a frame."
+          — Also PROJECT-WIDE (same Renderer used by every scene that
+            references this pipeline). This is where SCGI's Renderer
+            Feature lives — Inspector → Renderer Features list →
+            "Add Renderer Feature" → Surface Cache Global
+            Illumination. One click, no settings on the feature
+            itself, it's purely an on/off install.
+
+Global Volume (a GameObject, per-scene)
+  — a COMPLETELY SEPARATE, parallel layer. Does NOT reach into or
+    override anything in PC_RPAsset/PC_Renderer — those stay fixed
+    regardless. Only controls a distinct category of "Volume
+    Components" specifically designed to be tunable this way
+    (ColorAdjustments, Bloom, Vignette, and SCGI's own override).
+  — "the per-scene (or even per-area) dial for whatever the pipeline
+    chose to expose this way."
+  — Not every Renderer Feature has a matching Volume Override (Screen
+    Space Ambient Occlusion configures itself differently) — SCGI
+    happens to use this pattern: Renderer Feature = capability exists,
+    Volume Override = how it behaves in THIS scene.
+```
+
+**Practical rule of thumb**: RPAsset and Renderer are rare, deliberate,
+project-wide changes (performance/platform tuning). Volumes are the
+everyday, per-scene, per-mood dial. This project's lighting agent only
+ever touches Volumes and individual Lights, never the Renderer/
+RPAsset — correctly treated as fixed infrastructure, not something an
+automated mood-tuning loop should reach into.
+
+### Volumes can be local, not just global
+
+No hard limit on how many Volumes a scene can have (practical limit is
+just per-frame evaluation cost). A scene can have one Global Volume
+(always active, scene-wide baseline) PLUS any number of **Local**
+Volumes, each gated by a trigger collider and a blend distance —
+Unity blends the overridden fields between whichever Volumes the
+camera is currently near/inside, weighted by distance and priority.
+This means different ROOMS in one scene could have different SCGI/
+grading/contrast settings, not just one setting for the whole scene.
+
+**When it's actually worth it vs. not**: Local Volumes earn their keep
+when a scene has genuinely distinct spatial zones worth different
+treatment (e.g. `Demo_Interior.unity`'s multiple rooms). In a single
+small, compact room (this project's Mess Hall scene, diagonal ~9
+units), there's no real spatial separation for a blend to read as two
+different places — it would likely feel like inconsistent lighting
+rather than deliberate zoning. For contrast within one small room, the
+better lever is the existing KEY/FILL/RIM light system (range,
+spot_angle, shadow_strength per light) — spatial contrast controlled
+per-light, no blending math, no extra moving parts, and it's the
+lever this project's whole guardrail/lever system is already built
+around.
+
+### SCGI's own tunable parameters (Volume Override)
+
+Full field list confirmed against official docs (only a few have
+published numeric defaults — most are qualitative-only in Unity's own
+reference, don't report a number as fact unless verified live):
+
+| Parameter | What it controls |
+|---|---|
+| Intensity | Overall contribution of indirect light (post-multiplies total GI output) |
+| Multi Bounce | Whether light can bounce between multiple surfaces (>1 bounce) |
+| Size | World-space region SCGI covers — safe to change at runtime, no perf spike |
+| Resolution | Patches per cascade — runtime change causes a perf spike (buffer reallocation); lower only as a last resort |
+| Cascade Count | Distributes patch detail by camera distance — runtime change also causes a perf spike |
+| Sample Count | Rays per patch per frame — **the main noise lever**; confirmed live this project's build silently clamps it to a max of 32, values above that are rejected with no error |
+| Temporal Smoothing | Blend with previous frames — more = stable but laggier; per official docs, raise Sample Count BEFORE relying on this |
+| Spatial Filtering | Blurs across neighboring patches — reduces noise but can increase light leaking; also raise Sample Count first |
+| Rendering Layer Mask | Which renderers contribute to GI — can exclude specific geometry |
+| Focus Target | Recenter cascades on a GameObject instead of the camera (scene-Volume only, not on a Volume Profile asset) |
+| Denoising Pass Count | Passes on final upsample to screen resolution — more = cleaner, costs more per frame |
+
+**Official tuning order** (`docs.unity.com/.../surface-cache-gi/tune`,
+"Reduce ray tracing noise"): push Sample Count as high as perf allows
+FIRST (measured in a build, not the Editor), THEN reduce Temporal/
+Spatial Filtering down from wherever it is until the result just
+starts to look unstable — not the reverse.
+
+**Real caveat found live on this project**: with the Volume set up
+correctly, SCGI needs several consecutive frames of continuous redraw
+to converge — a single on-demand screenshot can catch it mid-
+accumulation (noisy/incomplete). There's also a known open Unity
+Editor bug (confirmed in this project's exact build range,
+`6000.7.0b11`) where SCGI misbehaves if Scene view and Game view are
+both visible at once. To verify a result is actually converged rather
+than guessing from one screenshot: `Window > Analysis > Rendering
+Debugger > Surface Cache > View Mode = Stable Irradiance` shows the
+real, filtered result the game actually uses.
+
