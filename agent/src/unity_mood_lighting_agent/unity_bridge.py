@@ -396,6 +396,39 @@ def capture_game_view(output_path: str | None = None) -> CaptureResult:
     return CaptureResult(path=raw["savedPath"], width=raw["width"], height=raw["height"])
 
 
+def scene_has_active_scgi() -> bool:
+    """Whether the CURRENT scene's Global Volume has a real, enabled
+    Surface Cache GI override right now (2026-11-30, added alongside the
+    bounce_intensity forcing guardrail) — this is scene infrastructure,
+    not a per-mood creative decision, Eran's explicit call: the agent
+    never gets a tool to add/remove this, it's set up once per scene by a
+    human/dev. Used to scope the bounce_intensity-must-be-touched
+    guardrail to ONLY scenes that actually have GI wired up (this Mess
+    Hall scene does, the outdoor Forest scene used by golden_hour does
+    not) — without this gate, the new guardrail would wrongly reject
+    every attempt on a scene where bounce_intensity genuinely has no
+    effect to force."""
+    script = """
+    using UnityEngine;
+    using UnityEngine.Rendering;
+    using UnityEngine.Rendering.Universal;
+    using System.Linq;
+
+    var vols = UnityEngine.Object.FindObjectsByType<Volume>(FindObjectsInactive.Include);
+    foreach (var v in vols) {
+        var profile = v.sharedProfile;
+        if (profile == null) continue;
+        SurfaceCacheGIVolumeOverride scgi;
+        if (profile.TryGet<SurfaceCacheGIVolumeOverride>(out scgi)) {
+            if (scgi.active && scgi.enabled.value) return true;
+        }
+    }
+    return false;
+    """
+    result = _run_unity_script(script)
+    return json.loads(result.stdout) is True
+
+
 # --- Rendered-content visibility guardrail (decided live with Eran,
 # 2026-11-23) ----------------------------------------------------------
 #

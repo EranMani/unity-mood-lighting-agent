@@ -1,5 +1,87 @@
 %YAML 1.1
 %TAG !u! tag:unity3d.com,2011:
+--- !u!114 &-9057377215949662132
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ac1e685d8f7565142b879339cd471764, type: 3}
+  m_Name: SurfaceCacheGIVolumeOverride
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.SurfaceCacheGIVolumeOverride
+  active: 1
+  enabled:
+    m_OverrideState: 0
+    m_Value: 1
+  intensity:
+    m_OverrideState: 0
+    m_Value: 1
+  lightTransportMultiBounce:
+    m_OverrideState: 0
+    m_Value: 1
+  lightTransportBouncePatchAllocation:
+    m_OverrideState: 0
+    m_Value: 0
+  lightTransportSampleCount:
+    m_OverrideState: 0
+    m_Value: 2
+  lightTransportRenderingLayerMask:
+    m_OverrideState: 0
+    m_Value:
+      serializedVersion: 0
+      m_Bits: 4294967295
+  lightTransportDefragCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportWarmupSampleMultiplier:
+    m_OverrideState: 0
+    m_Value: 2
+  lightTransportPunctualLightCandidateCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportRayTracingNormalBias:
+    m_OverrideState: 0
+    m_Value: 0
+  patchFilteringTemporalSmoothing:
+    m_OverrideState: 0
+    m_Value: 0.8
+  patchFilteringSpatialEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  patchFilteringSpatialSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  patchFilteringSpatialRadius:
+    m_OverrideState: 0
+    m_Value: 1
+  patchFilteringPostTemporalEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  screenFilteringLookupSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  screenFilteringDenoisingPassCount:
+    m_OverrideState: 0
+    m_Value: 2
+  volumeSize:
+    m_OverrideState: 0
+    m_Value: 128
+  volumeResolution:
+    m_OverrideState: 0
+    m_Value: 32
+  volumeCascadeCount:
+    m_OverrideState: 0
+    m_Value: 4
+  volumeDistanceFallback:
+    m_OverrideState: 0
+    m_Value: 0
+  volumePatchWarpingEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  m_SerializedVersion: 1
 --- !u!114 &-8749041542049007243
 MonoBehaviour:
   m_ObjectHideFlags: 3
@@ -22,6 +104,134 @@ MonoBehaviour:
   gain:
     m_OverrideState: 0
     m_Value: {x: 1, y: 1, z: 1, w: 0}
+--- !u!114 &-6667225045547877398
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6bd486065ce11414fa40e631affc4900, type: 3}
+  m_Name: ProbeVolumesOptions
+  m_EditorClassIdentifier: Unity.RenderPipelines.Core.Runtime::UnityEngine.Rendering.ProbeVolumesOptions
+  active: 0
+  normalBias:
+    m_OverrideState: 1
+    m_Value: 2
+  viewBias:
+    m_OverrideState: 1
+    m_Value: 1.13
+  scaleBiasWithMinProbeDistance:
+    m_OverrideState: 1
+    m_Value: 0
+  samplingNoise:
+    m_OverrideState: 1
+    m_Value: 1
+  animateSamplingNoise:
+    m_OverrideState: 0
+    m_Value: 1
+  leakReductionMode:
+    m_OverrideState: 0
+    m_Value: 2
+  minValidDotProductValue:
+    m_OverrideState: 0
+    m_Value: 0.1
+  occlusionOnlyReflectionNormalization:
+    m_OverrideState: 0
+    m_Value: 1
+  intensityMultiplier:
+    m_OverrideState: 0
+    m_Value: 1
+  skyOcclusionIntensityMultiplier:
+    m_OverrideState: 0
+    m_Value: 1
+  worldOffset:
+    m_OverrideState: 0
+    m_Value: {x: 0, y: 0, z: 0}
+--- !u!114 &-793427332667274837
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ac1e685d8f7565142b879339cd471764, type: 3}
+  m_Name: SurfaceCacheGIVolumeOverride
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.SurfaceCacheGIVolumeOverride
+  active: 1
+  enabled:
+    m_OverrideState: 1
+    m_Value: 1
+  intensity:
+    m_OverrideState: 1
+    m_Value: 0.94
+  lightTransportMultiBounce:
+    m_OverrideState: 0
+    m_Value: 1
+  lightTransportBouncePatchAllocation:
+    m_OverrideState: 0
+    m_Value: 0
+  lightTransportSampleCount:
+    m_OverrideState: 1
+    m_Value: 32
+  lightTransportRenderingLayerMask:
+    m_OverrideState: 0
+    m_Value:
+      serializedVersion: 0
+      m_Bits: 4294967295
+  lightTransportDefragCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportWarmupSampleMultiplier:
+    m_OverrideState: 1
+    m_Value: 16
+  lightTransportPunctualLightCandidateCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportRayTracingNormalBias:
+    m_OverrideState: 0
+    m_Value: 2.1
+  patchFilteringTemporalSmoothing:
+    m_OverrideState: 1
+    m_Value: 0.5
+  patchFilteringSpatialEnabled:
+    m_OverrideState: 1
+    m_Value: 1
+  patchFilteringSpatialSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  patchFilteringSpatialRadius:
+    m_OverrideState: 0
+    m_Value: 1
+  patchFilteringPostTemporalEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  screenFilteringLookupSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  screenFilteringDenoisingPassCount:
+    m_OverrideState: 0
+    m_Value: 2
+  volumeSize:
+    m_OverrideState: 1
+    m_Value: 128
+  volumeResolution:
+    m_OverrideState: 1
+    m_Value: 93
+  volumeCascadeCount:
+    m_OverrideState: 1
+    m_Value: 6
+  volumeDistanceFallback:
+    m_OverrideState: 1
+    m_Value: 1
+  volumePatchWarpingEnabled:
+    m_OverrideState: 1
+    m_Value: 1
+  m_SerializedVersion: 1
 --- !u!114 &11400000
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -39,7 +249,8 @@ MonoBehaviour:
   - {fileID: 5063868091699964394}
   - {fileID: 3089218185521834206}
   - {fileID: -8749041542049007243}
-  - {fileID: 0}
+  - {fileID: -793427332667274837}
+  - {fileID: -6667225045547877398}
 --- !u!114 &3089218185521834206
 MonoBehaviour:
   m_ObjectHideFlags: 3
@@ -121,10 +332,10 @@ MonoBehaviour:
   active: 1
   postExposure:
     m_OverrideState: 1
-    m_Value: 0.39
+    m_Value: -0.13
   contrast:
     m_OverrideState: 1
-    m_Value: 17.6
+    m_Value: 72
   colorFilter:
     m_OverrideState: 0
     m_Value: {r: 1, g: 1, b: 1, a: 1}
@@ -134,3 +345,85 @@ MonoBehaviour:
   saturation:
     m_OverrideState: 1
     m_Value: 7.8
+--- !u!114 &8771686653721792030
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ac1e685d8f7565142b879339cd471764, type: 3}
+  m_Name: SurfaceCacheGIVolumeOverride
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.SurfaceCacheGIVolumeOverride
+  active: 1
+  enabled:
+    m_OverrideState: 0
+    m_Value: 1
+  intensity:
+    m_OverrideState: 0
+    m_Value: 1
+  lightTransportMultiBounce:
+    m_OverrideState: 0
+    m_Value: 1
+  lightTransportBouncePatchAllocation:
+    m_OverrideState: 0
+    m_Value: 0
+  lightTransportSampleCount:
+    m_OverrideState: 0
+    m_Value: 2
+  lightTransportRenderingLayerMask:
+    m_OverrideState: 0
+    m_Value:
+      serializedVersion: 0
+      m_Bits: 4294967295
+  lightTransportDefragCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportWarmupSampleMultiplier:
+    m_OverrideState: 0
+    m_Value: 2
+  lightTransportPunctualLightCandidateCount:
+    m_OverrideState: 0
+    m_Value: 4
+  lightTransportRayTracingNormalBias:
+    m_OverrideState: 0
+    m_Value: 0
+  patchFilteringTemporalSmoothing:
+    m_OverrideState: 0
+    m_Value: 0.8
+  patchFilteringSpatialEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  patchFilteringSpatialSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  patchFilteringSpatialRadius:
+    m_OverrideState: 0
+    m_Value: 1
+  patchFilteringPostTemporalEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  screenFilteringLookupSampleCount:
+    m_OverrideState: 0
+    m_Value: 4
+  screenFilteringDenoisingPassCount:
+    m_OverrideState: 0
+    m_Value: 2
+  volumeSize:
+    m_OverrideState: 0
+    m_Value: 128
+  volumeResolution:
+    m_OverrideState: 0
+    m_Value: 32
+  volumeCascadeCount:
+    m_OverrideState: 0
+    m_Value: 4
+  volumeDistanceFallback:
+    m_OverrideState: 0
+    m_Value: 0
+  volumePatchWarpingEnabled:
+    m_OverrideState: 0
+    m_Value: 1
+  m_SerializedVersion: 1

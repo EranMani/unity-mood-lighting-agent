@@ -78,6 +78,7 @@ from unity_mood_lighting_agent.unity_bridge import (
     list_scene_transforms,
     open_scene,
     restore_scene_baseline,
+    scene_has_active_scgi,
 )
 
 load_dotenv()
@@ -191,6 +192,7 @@ def _snapshot_lever_state() -> dict:
             "color": (round(lp.color_r or 0.0, 3), round(lp.color_g or 0.0, 3), round(lp.color_b or 0.0, 3)),
             "range": round(lp.range, 3) if lp.range is not None else None,
             "spot_angle": round(lp.spot_angle, 2) if lp.spot_angle is not None else None,
+            "bounce_intensity": round(lp.bounce_intensity, 4) if lp.bounce_intensity is not None else None,
         }
     color = get_color_adjustments()
     vignette = get_vignette()
@@ -248,6 +250,8 @@ def _diff_levers(before: dict, after: dict) -> set[str]:
             changed.add("falloff_range")
         if b["color"] != a["color"]:
             changed.add("color")
+        if b.get("bounce_intensity") != a.get("bounce_intensity"):
+            changed.add("bounce_intensity")
     if before["ambient"] != after["ambient"]:
         changed.add("ambient")
     if before["skybox"] != after["skybox"]:
@@ -777,7 +781,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     print(
                         f"  [light] {o.name}: light_type={lp.light_type} intensity={lp.intensity} range={lp.range} "
                         f"shadow_type={lp.shadow_type} shadow_strength={lp.shadow_strength} "
-                        f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f})"
+                        f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f}) bounce_intensity={lp.bounce_intensity}"
                     )
                     real_light_state.append(
                         {
@@ -788,6 +792,7 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                             "shadow_type": lp.shadow_type,
                             "shadow_strength": lp.shadow_strength,
                             "color": [round(lp.color_r or 0.0, 2), round(lp.color_g or 0.0, 2), round(lp.color_b or 0.0, 2)],
+                            "bounce_intensity": lp.bounce_intensity,
                         }
                     )
 
@@ -1011,6 +1016,76 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                         "no emissive material was ever touched despite real candidates existing."
                     )
                 continue  # skip the judge entirely, retry without burning that call
+
+            # Hard guardrail (2026-11-30, Eran's explicit call: "force him to
+            # use it so we can play with contrast... using the indirect
+            # multiplier to bring more light slightly to the area") — same
+            # proven mechanism as no_emissive_change above. Confirmed live
+            # this was needed, not speculative: a real eval run had
+            # agent.py's own HORROR instructions telling the agent to target
+            # bounce_intensity 8-15x for this GI-lit scene, but the agent
+            # never touched it once across 3 attempts, pushing direct
+            # intensity instead (turned out tools.py's guardrail was
+            # silently rejecting anything over 5 — fixed above, but a stale
+            # tool ceiling isn't the only risk, prose alone has already
+            # failed to move this lever once in practice, hence a hard
+            # check, not just the ceiling fix). Scoped to scenes with a
+            # real, enabled SCGI Volume Override (scene_has_active_scgi())
+            # so this can't fire on a scene like the outdoor Forest scene
+            # (golden_hour) where bounce_intensity has no GI to multiply —
+            # checked live per agentic-guardrail-engineering's collision
+            # rule before adding this.
+            #
+            # 2026-11-30, SAME SESSION, caught live on the very first real
+            # run of this guardrail (exact same false-rejection shape this
+            # project already documented for no_transform_change): checking
+            # attempt_levers (this attempt's OWN diff) requires the lever to
+            # change EVERY single attempt forever, even after it's already
+            # been set correctly — a run that set bounce_intensity=11 then
+            # 12.5, then correctly left it alone on attempt 3 to fix
+            # position/rotation instead, got wrongly rejected. Fixed to
+            # check CURRENT REAL STATE on the real KEY light(s) instead of
+            # the latest diff: has bounce_intensity actually been pushed
+            # meaningfully above Unity's inert default (1.0), at any point,
+            # not "did it change again just now."
+            key_bounce_intensities = [
+                s.get("bounce_intensity") for s in real_light_state
+                for a in decision.light_role_assignments
+                if a.instance_id == s["instance_id"] and a.role == LightRole.KEY
+            ]
+            key_bounce_intensity_used = any(
+                bi is not None and bi > 3.0 for bi in key_bounce_intensities
+            )
+            if scene_has_active_scgi() and not key_bounce_intensity_used:
+                print(
+                    f"[guardrail] attempt {attempt}/{MAX_ATTEMPTS} no real KEY light has a meaningful "
+                    f"bounce_intensity on a GI-enabled scene (current KEY bounce_intensity(s)="
+                    f"{key_bounce_intensities or 'none'}) — rejected before judge call"
+                )
+                feedback = (
+                    "Your KEY light's real bounce_intensity (verified from real scene state, not your "
+                    "own report) is still at or near Unity's inert default — this scene has real-time "
+                    "Surface Cache GI active, and a meaningful bounce_intensity on your KEY is now a "
+                    "hard requirement here, not optional. With GI live, bounce_intensity is the KEY's "
+                    "real dominance lever, not direct intensity — see your instructions' INTENSITY VS "
+                    "BOUNCE_INTENSITY guidance (direct ~1.0-2.5, bounce_intensity ~11, confirmed "
+                    "non-monotonic via real A/B testing on this scene). You MUST call "
+                    "set_light_properties with a real bounce_intensity change on your KEY light."
+                )
+                attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
+                if attempt == MAX_ATTEMPTS:
+                    _log_guardrail_rejection(
+                        task, attempt, "no_bounce_intensity_change", {"key_bounce_intensities": key_bounce_intensities}, case_name, run_started_at,
+                    )
+                    result_shot = capture_game_view(output_path=str(shot_dir / "result.png"))
+                    shutil.copyfile(result_shot.path, latest_dir / "result.png")
+                    print(f"[screenshot] result saved: {result_shot.path} (+ latest/)")
+                    return (
+                        f"Gave up after {MAX_ATTEMPTS} attempts. Final attempt was rejected: "
+                        "no KEY light ever had a meaningful bounce_intensity on a GI-enabled scene."
+                    )
+                continue  # skip the judge entirely, retry without burning that call
+
 
             # 2026-11-29, Eran's call: a completely unlit scene (zero real KEY light) could
             # previously sail straight to the judge — the range guardrail above only runs

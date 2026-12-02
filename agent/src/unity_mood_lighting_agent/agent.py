@@ -107,6 +107,7 @@ class Lever(str, Enum):
     SKYBOX = "skybox"
     GLOBAL_GRADING = "global_grading"  # color_adjustments/vignette/fog together
     EMISSIVE = "emissive"  # set_emissive_properties — a prop's own self-glow, not a Light
+    BOUNCE_INTENSITY = "bounce_intensity"  # Light.bounceIntensity ("Indirect Multiplier") — the GI-era dominance lever, separate from direct intensity
 
 
 class LeverUsage(BaseModel):
@@ -408,10 +409,21 @@ agent = Agent(
         "multiplier on how much of that the room receives. Target: KEY "
         "direct intensity roughly 1.0-2.5 (a Directional light this "
         "bright already reads as a strong source once GI bounces it "
-        "around the room), bounce_intensity roughly 8-15x. Going back to "
-        "the old 'push intensity hard, leave bounce_intensity alone' "
-        "pattern reproduces the exact flat/isolated-props failure this "
-        "was fixed from. Real shadow_type (hard or soft both valid "
+        "around the room), bounce_intensity around 11x specifically — "
+        "CONFIRMED NON-MONOTONIC via a real live A/B on this Mess Hall "
+        "scene, 2026-11-30: 7x and 15x BOTH scored worse (judge 4/10, "
+        "'isolated glows in an underlit room') than 11x (judge 6/10, "
+        "real room-shaping feedback) — this is a local optimum on THIS "
+        "scene, not just a floor to clear or a range to push toward "
+        "either end. Don't chase the judge's own prose recommendation to "
+        "raise or lower this number without a real A/B check — the same "
+        "live test found the judge's own 'decrease bounce_intensity' "
+        "critique was WRONG when tested (made the score worse, not "
+        "better), so its qualitative reasoning about this specific lever "
+        "is not reliable, only a measured before/after score is. Going "
+        "back to the old 'push intensity hard, leave bounce_intensity "
+        "alone' pattern reproduces the exact flat/isolated-props failure "
+        "this was fixed from. Real shadow_type (hard or soft both valid "
         "now — hard for a crisp practical accent, soft is fine for the "
         "main Directional key since its own falloff gradient is already "
         "doing the 'fading visibility' work), shadow_strength 0.6-1.0 "

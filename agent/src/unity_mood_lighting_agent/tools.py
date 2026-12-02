@@ -300,8 +300,18 @@ def set_light_properties(
     # a unit-sanity ceiling tracking real headroom, not a taste limiter.
     if intensity is not None and not (0 < intensity <= 30):
         return f"Rejected: intensity {intensity} is out of the sane range (0, 30]. Pick a smaller positive value."
-    if bounce_intensity is not None and not (0 <= bounce_intensity <= 5):
-        return f"Rejected: bounce_intensity {bounce_intensity} is out of the sane range [0, 5]."
+    # 2026-11-30, Eran's call: raised 5 -> 20. Found live (agentic-guardrail-
+    # engineering rule 35): this ceiling was stale from before this scene's
+    # real-time Surface Cache GI was wired up — agent.py's own HORROR
+    # instructions tell the agent to target bounce_intensity 8-15x for a
+    # GI-lit scene, but this guardrail silently hard-rejected anything over
+    # 5, directly contradicting the prompted guidance. The agent has no way
+    # to escalate a rejection beyond quietly abandoning the lever, which is
+    # exactly what happened in a real eval run (bounce_intensity never
+    # touched once across 3 attempts). 20 gives headroom above the
+    # prescribed 8-15x band without being unbounded.
+    if bounce_intensity is not None and not (0 <= bounce_intensity <= 20):
+        return f"Rejected: bounce_intensity {bounce_intensity} is out of the sane range [0, 20]."
     if range is not None and range <= 0:
         return f"Rejected: range {range} must be positive. Compare against get_scene_bounds()'s diagonal for a sensible size."
     if spot_angle is not None and not (1 <= spot_angle <= 179):
