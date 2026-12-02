@@ -1717,19 +1717,29 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             # prose already said not to over-grade and got ignored once already (same "concept right,
             # no number to check against" gap as the KEY range and rim-intensity guardrails above),
             # so per standing policy this is now a real hard guardrail, not just an instruction.
+            #
+            # 2026-12-02, Eran's call: DROPPED the ambient floor specifically. Root-caused where it
+            # came from: this guardrail was added the same session HORROR's key was still Directional
+            # (a flat, non-pool-forming wash) -- the "soft haze, not a carved pool" symptom it was
+            # built to prevent was very likely that structural problem, not low ambient. The floor
+            # itself directly contradicted this project's OWN existing instruction a few hundred lines
+            # up in agent.py's FILL guidance (ambient should go near 0 for dramatic moods, independent
+            # of fill ratio) -- two hard-contradicting rules on the same lever, never caught because
+            # the Directional-key era's key never got narrow enough to expose it. GI's bounce
+            # contribution for HORROR already has its own dedicated, correctly-gated guardrail
+            # (no_bounce_intensity_change, scoped to scene_has_active_scgi()) that works off the KEY's
+            # bounce_intensity, not scene ambient -- ambient was never the real GI-feeding lever here.
+            # Kept the other 4 ceilings below (post_exposure/contrast/fog/vignette): those are genuine
+            # whole-frame-crush prevention, independent of GI or ambient, still a real risk.
             if decision.mood_breakdown.strategy_archetype == StrategyArchetype.HORROR:
-                real_ambient = get_ambient().intensity
                 real_color_adj = get_color_adjustments()
                 real_vignette = get_vignette()
                 real_fog = get_fog()
-                AMBIENT_FLOOR = 0.08 * 0.95  # small float-round-trip tolerance, same pattern as other ceilings
                 POST_EXPOSURE_FLOOR = -0.1 * 1.05
                 CONTRAST_CEILING = 35 * 1.05
                 FOG_DENSITY_CEILING = 0.08 * 1.05
                 VIGNETTE_CEILING = 0.5 * 1.05
                 grading_violations = []
-                if real_ambient < AMBIENT_FLOOR:
-                    grading_violations.append(f"ambient={real_ambient:.3f} (need >= 0.08 — GI needs real base light to bounce)")
                 if real_color_adj.post_exposure < POST_EXPOSURE_FLOOR:
                     grading_violations.append(f"post_exposure={real_color_adj.post_exposure:.3f} (need >= -0.1)")
                 if real_color_adj.contrast > CONTRAST_CEILING:
@@ -1745,13 +1755,12 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
                     )
                     guardrail_firings.append("horror_grading_exceeds_post_gi_ceiling")
                     feedback = (
-                        f"Your current grading/ambient values exceed HORROR's post-GI ceilings: "
-                        f"{grading_violations}. This scene now runs real-time GI (Surface Cache GI) — "
-                        "it needs real ambient base light to bounce off, and heavy post_exposure/"
-                        "contrast/fog/vignette crush the WHOLE frame including the key's own lit area "
-                        "and the GI bounce it produces, not just the room's true dark edges. Pull back "
-                        "whichever lever(s) are listed above to within their ceiling, and let the key "
-                        "light + GI's own bounce carry more of the mood instead."
+                        f"Your current grading values exceed HORROR's post-GI ceilings: "
+                        f"{grading_violations}. Heavy post_exposure/contrast/fog/vignette crush the "
+                        "WHOLE frame including the key's own lit pool and any GI bounce it produces, "
+                        "not just the room's true dark edges. Pull back whichever lever(s) are listed "
+                        "above to within their ceiling, and let the key light's own pool carry more of "
+                        "the mood instead."
                     )
                     attempt_history.append({"role": "user", "content": [{"type": "input_text", "text": feedback}]})
                     if attempt == MAX_ATTEMPTS:

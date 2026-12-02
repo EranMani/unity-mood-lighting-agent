@@ -4087,4 +4087,18 @@ Worked the ranked list in order, per Eran's explicit call.
 3. Carry over from the prior entry: re-test the position-vs-rotation clarification with a run that actually exercises a judge rotation-complaint -> retry cycle.
 4. Light-type research as a full subagent pass remains undone — today's fix was a direct code-read root-cause, not the originally planned research deliverable; worth doing properly if more type-choice tensions like this surface.
 
+## Ambient floor dropped from the post-GI grading guardrail, real judge score recovered (2026-12-02, same day, LATEST)
+
+Took item #1 from the ranked list above immediately, same session.
+
+1. **Root-caused the ambient floor itself, not just the symptom.** `horror_grading_exceeds_post_gi_ceiling`'s `AMBIENT_FLOOR=0.08` was added 2026-11-30, the SAME session HORROR's key was still forced Directional, to fight a "soft cyan haze... not a convincing carved pool" judge complaint. That symptom is near-certainly the Directional-key structural problem fixed earlier today, not an ambient problem — and the floor directly contradicted this project's OWN existing `agent.py` FILL guidance ("ambient... still usually wants to go near 0 for dramatic moods"), two hard-contradicting rules on the same lever that never collided until the key got narrow enough to expose it. GI's real bounce-feeding lever for HORROR is `bounce_intensity` on the KEY, already enforced by its own correctly-gated guardrail (`no_bounce_intensity_change`, scoped to `scene_has_active_scgi()`) — ambient was never the actual GI-feeding mechanism here. Dropped the ambient floor entirely; kept the other 4 ceilings (post_exposure/contrast/fog/vignette), which are genuine whole-frame-crush prevention independent of GI or ambient.
+
+2. **Verified live, real score this time**: re-ran horror end to end. Attempt 1 → `no_emissive_change` (expected). Attempt 2 → `horror_key_range_too_large` (expected, range 5.9 vs. ceiling 5.5, fix #2 still correctly live). Attempt 3 → **reached the judge, PASS 6/10** (contrast=7, color=8, shadow_structure=5, key_light_dominance=6). First real score since this morning's fixes, and the first time the case has reached the judge at all post-revert.
+
+3. **The judge's own critique changed character, a real qualitative signal, not just the number**: no more "pool-like, lacks falloff" (the Directional-key-era complaint). This run's recs were pure fine-tuning — narrow the falloff further, decrease intensity slightly, aim tighter toward the chair boundary — the judge is now critiquing how TIGHT the pool is, not whether a pool exists at all. Consistent with the pool-forming mechanic genuinely working now, not yet tuned to its best shape.
+
+**Open for next session (ranked)**:
+1. Push on the judge's own recs from this run (narrow falloff_range further, ease intensity slightly, retarget rotation toward the chair/arcade boundary) and re-test — current 6/10 is below the old 8/10 Spot/Point-era peak, worth another cycle or two before concluding where this settles.
+2. Re-test the position-vs-rotation clarification with a run that actually exercises a judge rotation-complaint → retry cycle — this run's own `rotation_fix_not_applied` pending state (judge asked for a rotation change) is exactly that opportunity, carry it into the next run.
+3. Light-type research as a full subagent pass still undone (today's two fixes were direct code-read root-causes, not the originally planned research deliverable).
 
