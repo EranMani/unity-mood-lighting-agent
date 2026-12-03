@@ -160,6 +160,47 @@ def list_scene_transforms() -> list[ObjectTransform]:
     return entries
 
 
+_LIST_AGENT_LIGHTS_SCRIPT = """
+var list = new System.Collections.Generic.List<object>();
+foreach (var light in UnityEngine.Object.FindObjectsByType<UnityEngine.Light>(UnityEngine.FindObjectsSortMode.None)) {
+  if (!light.gameObject.name.StartsWith("__PREFIX__")) continue;
+  var t = light.transform; var p = t.position; var r = t.eulerAngles;
+  object lightFields = new {
+    light_type = light.type.ToString(),
+    intensity = light.intensity,
+    color_r = light.color.r, color_g = light.color.g, color_b = light.color.b,
+    color_temperature = light.colorTemperature,
+    use_color_temperature = light.useColorTemperature,
+    bounce_intensity = light.bounceIntensity,
+    range = light.range,
+    spot_angle = light.spotAngle,
+    shadow_type = light.shadows.ToString().ToLower(),
+    shadow_strength = light.shadowStrength
+  };
+  list.Add(new { instance_id = light.gameObject.GetEntityId().GetRawData().ToString(), name = light.gameObject.name, pos_x = p.x, pos_y = p.y, pos_z = p.z, rot_x = r.x, rot_y = r.y, rot_z = r.z, is_light = true, light_fields = lightFields });
+}
+return list;
+""".strip()
+
+
+def list_agent_lights(name_prefix: str) -> list[ObjectTransform]:
+    """Cheap per-attempt alternative to list_scene_transforms() — walks
+    ONLY Light components via FindObjectsByType<Light>(), filtered by
+    name prefix, skipping the collider/bounds/frustum walk
+    list_scene_transforms() pays for every one of the scene's ~4,000
+    non-light objects. Use this every attempt instead of re-walking the
+    whole scene when only agent lights can have changed (see
+    docs/unity-bridge-history.md)."""
+    script = _LIST_AGENT_LIGHTS_SCRIPT.replace("__PREFIX__", name_prefix)
+    result = _run_unity_script(script)
+    raw = json.loads(result.stdout)
+    entries = []
+    for entry in raw:
+        light_fields = entry.pop("light_fields", None)
+        entries.append(ObjectTransform(**entry, light=_light_properties_from_inlined_fields(light_fields)))
+    return entries
+
+
 _RAYCAST_CANDIDATE_SCRIPT = """
 var origin = new UnityEngine.Vector3(__POS_X__f, __POS_Y__f, __POS_Z__f);
 var rot = UnityEngine.Quaternion.Euler(__ROT_X__f, __ROT_Y__f, __ROT_Z__f);

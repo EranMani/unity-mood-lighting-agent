@@ -60,11 +60,12 @@ from unity_mood_lighting_agent.unity_geometry import (
     check_rotation_aims_at_geometry,
     get_camera_view_bounds,
     get_scene_bounds,
+    list_agent_lights,
     list_scene_transforms,
 )
 from unity_mood_lighting_agent.unity_scene import get_active_scene, open_scene
 from unity_mood_lighting_agent.unity_post_processing import get_ambient, get_color_adjustments, get_fog, get_vignette
-from unity_mood_lighting_agent.unity_lights import get_light_properties, set_light_properties
+from unity_mood_lighting_agent.unity_lights import set_light_properties
 from unity_mood_lighting_agent.unity_skybox import get_skybox
 from unity_mood_lighting_agent.unity_cli_utils import image_to_data_url
 from unity_mood_lighting_agent.unity_emissive import list_emissive_materials
@@ -85,14 +86,15 @@ GRADING_SEVERITY_FLOOR = 3.9  # pre-render arithmetic check on combined post-pro
 
 def _snapshot_lever_state() -> dict:
     """Real scene-state snapshot for deterministic lever-usage diffing —
-    never trusts the agent's own self-reported lever_accounting. Scoped to
-    AGENT-CREATED lights only (the scene's originals are disabled wholesale
-    and never touched again this case). See docs/unity-bridge-history.md."""
+    never trusts the agent's own self-reported lever_accounting. Uses the
+    cheap lights-only read (list_agent_lights, inlined properties), not a
+    full scene walk or per-light get_light_properties() calls. See
+    docs/unity-bridge-history.md."""
     lights = {}
-    for o in list_scene_transforms():
-        if not o.is_light or not o.name.startswith(AGENT_LIGHT_PREFIX):
+    for o in list_agent_lights(AGENT_LIGHT_PREFIX):
+        lp = o.light
+        if lp is None:
             continue
-        lp = get_light_properties(o.instance_id)
         lights[o.instance_id] = {
             "pos": (round(o.pos_x or 0.0, 3), round(o.pos_y or 0.0, 3), round(o.pos_z or 0.0, 3)),
             "rot": (round(o.rot_x or 0.0, 1), round(o.rot_y or 0.0, 1), round(o.rot_z or 0.0, 1)),
@@ -367,6 +369,8 @@ class _CaseState:
     last_real_aim_hit: dict = field(default_factory=dict)
     range_only_fix_expected: bool = False
     scores_this_run: list[int] = field(default_factory=list)
+    static_transforms: list = field(default_factory=list)
+    static_by_id: dict = field(default_factory=dict)
 
 
 class _GiveUp(Exception):
@@ -453,10 +457,17 @@ def _reset_scene_to_true_baseline() -> None:
     )
 
 
-async def _ensure_spatial_breakdown_ready() -> None:
-    """Run the spatial agent at most once per scene, ever — geometry
-    doesn't change between moods or attempts, so this is a create-if-
-    missing cache, not a per-attempt cost."""
+async def _compute_scene_spatial_layout() -> None:
+    """Calculate (or reuse the cached) scene spatial layout — which
+    objects/areas exist and how they relate (room shape, anchor points,
+    emissive objects). Runs AT MOST ONCE per scene, ever.
+
+    >>> HIDDEN LLM AGENT CALL <<< — on a cache miss this calls
+    ensure_spatial_breakdown() (spatial_agent.py), which itself calls
+    `await Runner.run(spatial_agent, prompt)` — a real model call, not a
+    deterministic Unity read. That's why this function is async and why
+    it's awaited here, even though nothing about its own body looks like
+    it's calling an LLM."""
     active_scene_path = get_active_scene().path
     cache_hit = load_cached_spatial_breakdown(active_scene_path) is not None
     spatial_breakdown = await ensure_spatial_breakdown(active_scene_path)
@@ -482,6 +493,16 @@ def _init_case_state(task: str, case_name: str | None) -> _CaseState:
 
     state = _CaseState(task=task, case_name=case_name, run_started_at=run_started_at, shot_dir=shot_dir, latest_dir=latest_dir)
     state.prev_lever_snapshot = _snapshot_lever_state()
+
+    # ONE full-scene walk per case (not per attempt) — see
+    # _collect_scene_state_this_attempt()'s docstring for why this is
+    # safe: everything except agent lights is truly static within a
+    # single Editor session, instance_ids included.
+    all_transforms = list_scene_transforms()
+    state.static_transforms = [
+        o for o in all_transforms if not (o.is_light and o.name.startswith(AGENT_LIGHT_PREFIX))
+    ]
+    state.static_by_id = {o.instance_id: o for o in state.static_transforms}
     return state
 
 
@@ -538,7 +559,10 @@ def _build_attempt_prompt(state: _CaseState) -> str:
 
 async def _run_lighting_agent(state: _CaseState, prompt_text: str) -> LightingDecision:
     """Capture the current live state as a visual starting point, build
-    this attempt's full conversation turn, and run the lighting agent."""
+    this attempt's full conversation turn, and run the lighting agent.
+
+    >>> LLM AGENT CALL <<< — `await Runner.run(agent, prompt)` below is
+    the actual model call that decides this attempt's lighting."""
     capture = capture_game_view()
     image_url = image_to_data_url(capture.path)
     current_turn = {
@@ -575,15 +599,12 @@ def _print_decision_debug(state: _CaseState, decision: LightingDecision) -> None
 
 
 def _collect_scene_state_this_attempt():
-    """Fresh live scene read for this attempt, plus the set of
-    agent-created light ids — the one source of truth both the UNUSED-
-    disabling step and the real_light_state collection below read from."""
-    scene_transforms_this_attempt = list_scene_transforms()
-    agent_light_ids_this_scene = {
-        o.instance_id for o in scene_transforms_this_attempt
-        if o.is_light and o.name.startswith(AGENT_LIGHT_PREFIX)
-    }
-    return scene_transforms_this_attempt, agent_light_ids_this_scene
+    """Cheap per-attempt agent-lights-only read (see list_agent_lights) —
+    everything else in the scene was already captured once in
+    state.static_transforms and never needs re-reading mid-case."""
+    agent_lights_this_attempt = list_agent_lights(AGENT_LIGHT_PREFIX)
+    agent_light_ids_this_scene = {o.instance_id for o in agent_lights_this_attempt}
+    return agent_lights_this_attempt, agent_light_ids_this_scene
 
 
 def _disable_unused_lights(decision: LightingDecision, agent_light_ids_this_scene: set[str]) -> None:
@@ -601,31 +622,34 @@ def _disable_unused_lights(decision: LightingDecision, agent_light_ids_this_scen
         print(f"  [disabled unused] {unused_ids}")
 
 
-def _collect_real_light_state(scene_transforms_this_attempt, agent_light_ids_this_scene: set[str]) -> list[dict]:
-    """Read ground-truth state for the agent's OWN lights only (not the
-    disabled originals) and print it, so a rejected attempt's real light
-    values are visible in the logs."""
+def _collect_real_light_state(agent_lights_this_attempt) -> list[dict]:
+    """Ground-truth state for the agent's OWN lights — read inline by
+    list_agent_lights() already, no separate per-light
+    get_light_properties() call needed. Printed so a rejected attempt's
+    real light values are visible in the logs."""
     real_light_state = []
-    for o in scene_transforms_this_attempt:
-        if o.is_light and o.instance_id in agent_light_ids_this_scene:
-            lp = get_light_properties(o.instance_id)
-            print(
-                f"  [light] {o.name}: light_type={lp.light_type} intensity={lp.intensity} range={lp.range} "
-                f"shadow_type={lp.shadow_type} shadow_strength={lp.shadow_strength} "
-                f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f}) bounce_intensity={lp.bounce_intensity}"
-            )
-            real_light_state.append(
-                {
-                    "instance_id": o.instance_id,
-                    "name": o.name,
-                    "intensity": lp.intensity,
-                    "range": lp.range,
-                    "shadow_type": lp.shadow_type,
-                    "shadow_strength": lp.shadow_strength,
-                    "color": [round(lp.color_r or 0.0, 2), round(lp.color_g or 0.0, 2), round(lp.color_b or 0.0, 2)],
-                    "bounce_intensity": lp.bounce_intensity,
-                }
-            )
+    for o in agent_lights_this_attempt:
+        lp = o.light
+        if lp is None:
+            continue
+        print(
+            f"  [light] {o.name}: light_type={lp.light_type} intensity={lp.intensity} range={lp.range} "
+            f"shadow_type={lp.shadow_type} shadow_strength={lp.shadow_strength} "
+            f"color=({lp.color_r:.2f},{lp.color_g:.2f},{lp.color_b:.2f}) bounce_intensity={lp.bounce_intensity}"
+        )
+        real_light_state.append(
+            {
+                "instance_id": o.instance_id,
+                "name": o.name,
+                "light_type": lp.light_type,
+                "intensity": lp.intensity,
+                "range": lp.range,
+                "shadow_type": lp.shadow_type,
+                "shadow_strength": lp.shadow_strength,
+                "color": [round(lp.color_r or 0.0, 2), round(lp.color_g or 0.0, 2), round(lp.color_b or 0.0, 2)],
+                "bounce_intensity": lp.bounce_intensity,
+            }
+        )
     return real_light_state
 
 
@@ -680,13 +704,15 @@ def _print_target_vs_real_diagnostics(decision: LightingDecision, real_light_sta
 
 # --- Pre-judge guardrails ---------------------------------------------------
 
-def _check_rotation_fix_compliance(state: _CaseState, decision: LightingDecision, scene_transforms_this_attempt) -> bool:
+def _check_rotation_fix_compliance(state: _CaseState, decision: LightingDecision, agent_lights_this_attempt) -> bool:
     """Judge->agent rotation feedback loop: if last attempt's judge asked
     for a rotation fix on a light, verify (via real raycast, not the
     agent's claim) that its real aim actually changed. Returns True if
     rejected (caller should `continue`); updates state.last_real_aim_hit
-    either way."""
-    transforms_by_id = {o.instance_id: o for o in scene_transforms_this_attempt}
+    either way. transforms_by_id merges the once-per-case static objects
+    with this attempt's fresh agent lights (names on either side can be
+    a rotation target)."""
+    transforms_by_id = {**state.static_by_id, **{o.instance_id: o for o in agent_lights_this_attempt}}
     rotation_fix_violations = []
     for a in decision.light_role_assignments:
         if a.role == LightRole.KEY and a.aim_at_instance_id:
@@ -989,12 +1015,15 @@ def _check_frame_visibility_guardrail(state: _CaseState, post_attempt_capture) -
     return True
 
 
-def _check_contrast_dominance_and_range(state: _CaseState, decision: LightingDecision, post_attempt_capture) -> bool:
+def _check_contrast_dominance_and_range(
+    state: _CaseState, decision: LightingDecision, post_attempt_capture, light_by_id: dict
+) -> bool:
     """Only runs for requires_high_contrast moods, each check only runs
     once the previous one passed: real brightness-spread, then
     (non-HORROR) key-never-exceeds-baseline, then KEY range-vs-room-
     diagonal (HORROR gets the opposite ceiling rule from everyone else).
-    See docs/unity-bridge-history.md."""
+    light_by_id reuses this attempt's already-fetched real_light_state —
+    no fresh get_light_properties() calls. See docs/unity-bridge-history.md."""
     contrast = check_frame_contrast(post_attempt_capture.path)
     if not contrast.has_real_contrast:
         spread_ok = contrast.spread >= CONTRAST_SPREAD_FLOOR
@@ -1078,7 +1107,7 @@ def _check_contrast_dominance_and_range(state: _CaseState, decision: LightingDec
         wrong_type = [
             (a.instance_id, real_type)
             for a in key_assignments
-            if (real_type := get_light_properties(a.instance_id).light_type) not in ("Spot", "Point")
+            if (real_type := light_by_id.get(a.instance_id, {}).get("light_type")) not in ("Spot", "Point")
         ]
         if wrong_type:
             print(
@@ -1109,8 +1138,8 @@ def _check_contrast_dominance_and_range(state: _CaseState, decision: LightingDec
         oversized = [
             (a.instance_id, real_range)
             for a in key_assignments
-            if get_light_properties(a.instance_id).light_type != "Directional"
-            and (real_range := get_light_properties(a.instance_id).range) is not None
+            if light_by_id.get(a.instance_id, {}).get("light_type") != "Directional"
+            and (real_range := light_by_id.get(a.instance_id, {}).get("range")) is not None
             and real_range > ceiling_range * 1.01  # 1% tolerance for a float32 round-trip precision artifact
         ]
         if oversized:
@@ -1146,8 +1175,8 @@ def _check_contrast_dominance_and_range(state: _CaseState, decision: LightingDec
         undersized = [
             (a.instance_id, real_range)
             for a in key_assignments
-            if get_light_properties(a.instance_id).light_type != "Directional"
-            and (real_range := get_light_properties(a.instance_id).range) is not None
+            if light_by_id.get(a.instance_id, {}).get("light_type") != "Directional"
+            and (real_range := light_by_id.get(a.instance_id, {}).get("range")) is not None
             and real_range < required_range * 0.99
         ]
         if undersized:
@@ -1184,9 +1213,12 @@ def _check_contrast_dominance_and_range(state: _CaseState, decision: LightingDec
     return False
 
 
-def _check_horror_rim_vs_key(state: _CaseState, decision: LightingDecision, post_attempt_capture) -> bool:
+def _check_horror_rim_vs_key(
+    state: _CaseState, decision: LightingDecision, post_attempt_capture, light_by_id: dict
+) -> bool:
     """HORROR only: a rim/secondary light competing with the key is the
-    single most-repeated specific judge complaint on this archetype."""
+    single most-repeated specific judge complaint on this archetype.
+    light_by_id reuses this attempt's already-fetched real_light_state."""
     if decision.mood_breakdown.strategy_archetype != StrategyArchetype.HORROR:
         return False
     rim_assignments = [a for a in decision.light_role_assignments if a.role == LightRole.RIM]
@@ -1195,7 +1227,7 @@ def _check_horror_rim_vs_key(state: _CaseState, decision: LightingDecision, post
         return False
     key_intensities = [
         v for a in key_assignments_for_rim_check
-        if (v := get_light_properties(a.instance_id).intensity) is not None
+        if (v := light_by_id.get(a.instance_id, {}).get("intensity")) is not None
     ]
     if not key_intensities:
         return False
@@ -1204,7 +1236,7 @@ def _check_horror_rim_vs_key(state: _CaseState, decision: LightingDecision, post
     competing_rims = [
         (a.instance_id, real_intensity)
         for a in rim_assignments
-        if (real_intensity := get_light_properties(a.instance_id).intensity) is not None
+        if (real_intensity := light_by_id.get(a.instance_id, {}).get("intensity")) is not None
         and real_intensity > rim_ceiling
     ]
     if not competing_rims:
@@ -1280,23 +1312,28 @@ def _check_horror_grading_ceiling(state: _CaseState, decision: LightingDecision,
     return True
 
 
-def _check_horror_key_color_dim(state: _CaseState, decision: LightingDecision, post_attempt_capture) -> bool:
+def _check_horror_key_color_dim(
+    state: _CaseState, decision: LightingDecision, post_attempt_capture, light_by_id: dict
+) -> bool:
     """HORROR only: intensity*color*bounce_intensity combined — pushing
-    intensity alone while the color stays near-black still caps out dim."""
+    intensity alone while the color stays near-black still caps out dim.
+    light_by_id reuses this attempt's already-fetched real_light_state."""
     if decision.mood_breakdown.strategy_archetype != StrategyArchetype.HORROR:
         return False
     key_assignments_for_color_check = [a for a in decision.light_role_assignments if a.role == LightRole.KEY]
     KEY_EFFECTIVE_BRIGHTNESS_FLOOR = 1.5 * 0.95
     dim_keys = []
     for a in key_assignments_for_color_check:
-        lp = get_light_properties(a.instance_id)
-        if lp.intensity is None:
+        entry = light_by_id.get(a.instance_id)
+        if entry is None or entry.get("intensity") is None:
             continue
-        max_channel = max(lp.color_r or 0.0, lp.color_g or 0.0, lp.color_b or 0.0)
-        bounce = lp.bounce_intensity if lp.bounce_intensity is not None else 1.0
-        effective = lp.intensity * max_channel * max(bounce, 1.0)
+        intensity = entry["intensity"]
+        color = entry.get("color") or [0.0, 0.0, 0.0]
+        max_channel = max(color)
+        bounce = entry.get("bounce_intensity") if entry.get("bounce_intensity") is not None else 1.0
+        effective = intensity * max_channel * max(bounce, 1.0)
         if effective < KEY_EFFECTIVE_BRIGHTNESS_FLOOR:
-            dim_keys.append((a.instance_id, round(lp.intensity, 2), round(max_channel, 3), round(bounce, 2), round(effective, 3)))
+            dim_keys.append((a.instance_id, round(intensity, 2), round(max_channel, 3), round(bounce, 2), round(effective, 3)))
     if not dim_keys:
         return False
     print(
@@ -1332,7 +1369,7 @@ def _build_judge_scene_state(
     role_json: str,
     state_json: str,
     new_lever_snapshot: dict,
-    scene_transforms_this_attempt,
+    agent_lights_this_attempt,
 ) -> str:
     """Build the context block handed to the judge — same ground-truth
     role/state JSON the agent's own history gets, plus the agent's
@@ -1347,7 +1384,8 @@ def _build_judge_scene_state(
         for a in decision.judge_feedback_acknowledgments
     ) or "(none — attempt 1, or last attempt never reached you)"
 
-    spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path, live_scene=scene_transforms_this_attempt)
+    live_scene = state.static_transforms + agent_lights_this_attempt
+    spatial_breakdown = load_cached_spatial_breakdown(get_active_scene().path, live_scene=live_scene)
     spatial_text = (
         format_spatial_breakdown_for_prompt(spatial_breakdown)
         if spatial_breakdown is not None
@@ -1401,7 +1439,12 @@ def _build_judge_scene_state(
 async def _call_judge(state: _CaseState, decision: LightingDecision, post_attempt_capture, judge_scene_state: str):
     """Call the judge, record the score, print its verdict + axes +
     recommendations, and update state.key_rotation_fix_pending from its
-    rotation recommendations for the NEXT attempt."""
+    rotation recommendations for the NEXT attempt.
+
+    >>> HIDDEN LLM AGENT CALL <<< — judge_mood_match() (judge.py) calls
+    `await Runner.run(judge_agent, input_message)` internally. A real
+    model call happens here even though the line below just looks like
+    a normal async function call."""
     passed, judgement = await judge_mood_match(
         state.task, image_path=post_attempt_capture.path, scene_state=judge_scene_state
     )
@@ -1494,13 +1537,36 @@ def _record_judge_feedback_and_maybe_finish(state: _CaseState, judgement, post_a
 # --- The actual loop ---------------------------------------------------------
 
 async def run(task: str, case_name: str | None = None, scene_path: str | None = None) -> str:
-    """The v2 loop: lighting agent -> deterministic guardrails -> judge ->
-    pass/retry/give-up, up to MAX_ATTEMPTS. See docs/unity-bridge-history.md's
-    "main.py" section for the reasoning behind every guardrail below —
-    this function is deliberately just the SEQUENCE of steps."""
-    _ensure_correct_scene_open(scene_path)
-    _reset_scene_to_true_baseline()
-    await _ensure_spatial_breakdown_ready()
+    """The v2 loop, four stages per case:
+
+    1. SCENE SETUP (once, not per attempt): open the right scene, wipe it
+       back to its TRUE baseline (deletes any agent lights left over from
+       a previous run, restores + re-disables the scene's original
+       lights), make sure this scene's one-time spatial breakdown is cached.
+    2. Per attempt, up to MAX_ATTEMPTS: ask the lighting agent for a
+       decision, then read back what it ACTUALLY did in Unity — never
+       trust its self-report.
+    3. Run every deterministic guardrail (cheap, no LLM) against that real
+       state. Any guardrail that fires short-circuits straight to the next
+       attempt via `continue` — the judge is never called for a rejected attempt.
+    4. Only if every guardrail passed: call the judge. Passed -> done.
+       Failed -> its feedback is appended to the conversation and the loop
+       retries, until MAX_ATTEMPTS runs out and the case gives up.
+
+    See docs/unity-bridge-history.md's "main.py" section for the reasoning
+    behind any individual guardrail/constant — this function is
+    deliberately just the SEQUENCE of steps, not the reasoning.
+    """
+    # --- Stage 1: scene setup (once per case, not per attempt) -------------
+    _ensure_correct_scene_open(scene_path)  # switch the Editor to the right scene if it isn't already open
+    _reset_scene_to_true_baseline()  # wipe any leftover agent lights, restore + disable the scene's originals
+    await _compute_scene_spatial_layout()  # calculate (or reuse cached) scene spatial layout — HIDDEN LLM AGENT CALL on a cache miss, see its docstring
+
+    # state is this ONE case's mutable memory across every attempt: the
+    # real conversation history fed back to the agent, which levers have
+    # EVER been touched this case, any pending judge rotation-fix, scores
+    # so far, and the scene's static (non-agent-light) objects cached once
+    # at case start — see _CaseState's own docstring for the full field list.
     state = _init_case_state(task, case_name)
 
     with trace(
@@ -1513,52 +1579,77 @@ async def run(task: str, case_name: str | None = None, scene_path: str | None = 
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 state.attempt = attempt
 
+                # --- Stage 2: ask the lighting agent for this attempt's decision ---
                 prompt_text = _build_attempt_prompt(state)
-                decision = await _run_lighting_agent(state, prompt_text)
+                decision = await _run_lighting_agent(state, prompt_text)  # <<< LLM AGENT CALL (the lighting agent)
                 _print_decision_debug(state, decision)
 
-                scene_transforms_this_attempt, agent_light_ids_this_scene = _collect_scene_state_this_attempt()
+                # --- Read back what the agent ACTUALLY did in Unity (ground
+                # truth, never the agent's own claim). "agent lights" means
+                # lights the agent itself created this case (named
+                # AgentLight_*) — never the scene's own original fixtures,
+                # those were disabled once in Stage 1 and never touched again.
+                agent_lights_this_attempt, agent_light_ids_this_scene = _collect_scene_state_this_attempt()
                 _disable_unused_lights(decision, agent_light_ids_this_scene)
-                real_light_state = _collect_real_light_state(scene_transforms_this_attempt, agent_light_ids_this_scene)
+                real_light_state = _collect_real_light_state(agent_lights_this_attempt)
                 _print_target_vs_real_diagnostics(decision, real_light_state)
 
-                if _check_rotation_fix_compliance(state, decision, scene_transforms_this_attempt):
+                if _check_rotation_fix_compliance(state, decision, agent_lights_this_attempt):
                     continue
 
+                # A "lever" is one category of scene change the agent can
+                # make (position, rotation, intensity, color, falloff_range,
+                # emissive, bounce_intensity, ambient, skybox, global_grading
+                # — see the Lever enum in agent.py). We diff the real
+                # before/after scene state ourselves rather than trusting
+                # the agent's own self-reported lever_accounting, which has
+                # been caught diverging from reality before.
                 attempt_levers, created_lights, deleted_lights, new_lever_snapshot = _diff_and_record_levers(state, decision)
                 _print_judge_ack_diagnostics(decision, attempt_levers)
+
+                # Append this attempt's decision + the VERIFIED diff above as
+                # a real conversation turn, so next attempt's history matches
+                # ground truth instead of the agent's own possibly-wrong report.
                 role_json, state_json = _record_decision_turn(
                     state, decision, attempt_levers, created_lights, deleted_lights, real_light_state
                 )
 
-                if _check_grading_severity(state, new_lever_snapshot):
+                # --- Stage 3a: pre-render guardrails — pure arithmetic/state
+                # checks, no screenshot or judge call paid for yet. Any one
+                # that fires skips straight to the next attempt.
+                if _check_grading_severity(state, new_lever_snapshot):  # is the post-processing stack about to crush the frame?
                     continue
-                if _check_transform_touched(state, attempt_levers):
+                if _check_transform_touched(state, attempt_levers):  # has any light's position/rotation EVER moved this case?
                     continue
-                if _check_emissive_touched(state):
+                if _check_emissive_touched(state):  # has any emissive material EVER been touched this case?
                     continue
-                if _check_bounce_intensity_touched(state, decision, real_light_state):
+                if _check_bounce_intensity_touched(state, decision, real_light_state):  # GI scenes: has the KEY's bounce_intensity EVER been raised?
                     continue
-                if _check_real_key_light_exists(state, decision, real_light_state):
+                if _check_real_key_light_exists(state, decision, real_light_state):  # does a role=KEY assignment resolve to a REAL light?
                     continue
 
-                post_attempt_capture = capture_game_view()
-                if _check_frame_visibility_guardrail(state, post_attempt_capture):
+                post_attempt_capture = capture_game_view()  # only now, after every cheap check passed, pay for a real render
+
+                # --- Stage 3b: render-dependent guardrails — need the
+                # actual rendered pixels, so they run after capture above.
+                if _check_frame_visibility_guardrail(state, post_attempt_capture):  # did the frame go unreadably dark?
                     continue
+                light_by_id = {s["instance_id"]: s for s in real_light_state}  # instance_id -> real light dict, reused by every check below
                 if decision.mood_breakdown.requires_high_contrast:
-                    if _check_contrast_dominance_and_range(state, decision, post_attempt_capture):
+                    if _check_contrast_dominance_and_range(state, decision, post_attempt_capture, light_by_id):  # flat frame / key too dim / key range wrong for the room?
                         continue
-                if _check_horror_rim_vs_key(state, decision, post_attempt_capture):
+                if _check_horror_rim_vs_key(state, decision, post_attempt_capture, light_by_id):  # HORROR: is the rim light rivaling the key?
                     continue
-                if _check_horror_grading_ceiling(state, decision, post_attempt_capture):
+                if _check_horror_grading_ceiling(state, decision, post_attempt_capture):  # HORROR: has grading crushed the whole frame?
                     continue
-                if _check_horror_key_color_dim(state, decision, post_attempt_capture):
+                if _check_horror_key_color_dim(state, decision, post_attempt_capture, light_by_id):  # HORROR: is intensity*color*bounce still too dim?
                     continue
 
+                # --- Stage 4: every guardrail passed — now, and only now, call the judge ---
                 judge_scene_state = _build_judge_scene_state(
-                    state, decision, role_json, state_json, new_lever_snapshot, scene_transforms_this_attempt
+                    state, decision, role_json, state_json, new_lever_snapshot, agent_lights_this_attempt
                 )
-                passed, judgement = await _call_judge(state, decision, post_attempt_capture, judge_scene_state)
+                passed, judgement = await _call_judge(state, decision, post_attempt_capture, judge_scene_state)  # <<< HIDDEN LLM AGENT CALL (the judge)
                 if passed:
                     return _finish_success(state, judgement, post_attempt_capture)
                 _record_judge_feedback_and_maybe_finish(state, judgement, post_attempt_capture)
