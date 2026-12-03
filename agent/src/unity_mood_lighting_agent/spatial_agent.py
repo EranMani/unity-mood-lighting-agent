@@ -41,15 +41,14 @@ import re
 from agents import Agent, Runner
 from pydantic import BaseModel, Field
 
-from unity_mood_lighting_agent.unity_bridge import (
+from unity_mood_lighting_agent.unity_geometry import (
     BOUNDS_VOLUME_PROMPT_FLOOR,
-    EmissiveMaterialInfo,
-    capture_game_view,
     get_scene_bounds,
-    image_to_data_url,
-    list_emissive_materials,
     list_scene_transforms,
 )
+from unity_mood_lighting_agent.unity_emissive import EmissiveMaterialInfo, list_emissive_materials
+from unity_mood_lighting_agent.unity_capture import capture_game_view
+from unity_mood_lighting_agent.unity_cli_utils import image_to_data_url
 
 _SPATIAL_DIR = os.path.join(os.path.dirname(__file__), "data", "spatial_breakdowns")
 

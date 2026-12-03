@@ -16,27 +16,29 @@ acceptable at this scene size.
 
 from agents import function_tool
 
-from unity_mood_lighting_agent.unity_bridge import (
+from unity_mood_lighting_agent.unity_geometry import (
     check_position_within_bounds,
     check_rotation_aims_at_geometry,
     compute_look_at_rotation,
+    delete_object as _delete_object,
+    get_scene_bounds,
+    list_scene_transforms,
+)
+from unity_mood_lighting_agent.unity_geometry import set_object_transform as _set_object_transform
+from unity_mood_lighting_agent.unity_lights import (
     count_agent_lights,
     count_lights,
     create_light as _create_light,
-    delete_object as _delete_object,
     get_light_properties,
-    get_scene_bounds,
-    list_available_skyboxes,
-    list_scene_transforms,
 )
-from unity_mood_lighting_agent.unity_bridge import set_skybox as _set_skybox
-from unity_mood_lighting_agent.unity_bridge import set_color_adjustments as _set_color_adjustments
-from unity_mood_lighting_agent.unity_bridge import set_ambient as _set_ambient
-from unity_mood_lighting_agent.unity_bridge import set_fog as _set_fog
-from unity_mood_lighting_agent.unity_bridge import set_light_properties as _set_light_properties
-from unity_mood_lighting_agent.unity_bridge import set_object_transform as _set_object_transform
-from unity_mood_lighting_agent.unity_bridge import set_vignette as _set_vignette
-from unity_mood_lighting_agent.unity_bridge import get_emissive_properties, list_emissive_materials, set_emissive_properties as _set_emissive_properties
+from unity_mood_lighting_agent.unity_lights import set_light_properties as _set_light_properties
+from unity_mood_lighting_agent.unity_skybox import list_available_skyboxes
+from unity_mood_lighting_agent.unity_skybox import set_skybox as _set_skybox
+from unity_mood_lighting_agent.unity_post_processing import set_color_adjustments as _set_color_adjustments
+from unity_mood_lighting_agent.unity_post_processing import set_ambient as _set_ambient
+from unity_mood_lighting_agent.unity_post_processing import set_fog as _set_fog
+from unity_mood_lighting_agent.unity_post_processing import set_vignette as _set_vignette
+from unity_mood_lighting_agent.unity_emissive import get_emissive_properties, list_emissive_materials, set_emissive_properties as _set_emissive_properties
 
 MAX_LIGHTS = 10  # per README v0 guardrail plan: "total light count stays under a cap"
 # Bumped from 6 live with Eran: the sci-fi thriller mood test hit the cap

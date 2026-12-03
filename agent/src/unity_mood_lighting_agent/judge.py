@@ -15,7 +15,8 @@ from agents import Agent, Runner
 from pydantic import BaseModel, Field
 
 from unity_mood_lighting_agent.agent import Lever, LightRole
-from unity_mood_lighting_agent.unity_bridge import capture_game_view, image_to_data_url
+from unity_mood_lighting_agent.unity_capture import capture_game_view
+from unity_mood_lighting_agent.unity_cli_utils import image_to_data_url
 
 PASS_THRESHOLD = 6  # out of 10 — plain code decides this, not the LLM
 

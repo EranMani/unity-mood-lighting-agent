@@ -39,16 +39,15 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from unity_mood_lighting_agent.tools import aim_light_at, set_object_transform
-from unity_mood_lighting_agent.unity_bridge import (
-    capture_game_view,
+from unity_mood_lighting_agent.unity_capture import capture_game_view
+from unity_mood_lighting_agent.unity_geometry import (
     check_rotation_aims_at_geometry,
-    ensure_scene_ready,
     get_scene_bounds,
-    image_to_data_url,
     list_scene_transforms,
-    open_scene,
-    restore_scene_baseline,
 )
+from unity_mood_lighting_agent.unity_scene_baseline import ensure_scene_ready, restore_scene_baseline
+from unity_mood_lighting_agent.unity_cli_utils import image_to_data_url
+from unity_mood_lighting_agent.unity_scene import open_scene
 
 load_dotenv()
 

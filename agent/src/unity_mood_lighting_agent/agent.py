@@ -42,20 +42,23 @@ from unity_mood_lighting_agent.tools import (
     set_skybox,
     set_vignette,
 )
-from unity_mood_lighting_agent.unity_bridge import (
-    get_active_scene,
+from unity_mood_lighting_agent.unity_scene import get_active_scene
+from unity_mood_lighting_agent.unity_post_processing import (
     get_ambient,
-    get_baseline_brightness,
-    get_baseline_light_summary,
     get_color_adjustments,
     get_fog,
-    get_camera_info,
-    get_light_properties,
-    get_scene_bounds,
-    get_scene_palette,
     get_vignette,
-    list_scene_transforms,
+)
+from unity_mood_lighting_agent.unity_scene_baseline import (
+    get_baseline_brightness,
+    get_baseline_light_summary,
+    get_scene_palette,
+)
+from unity_mood_lighting_agent.unity_camera import get_camera_info
+from unity_mood_lighting_agent.unity_geometry import (
     BOUNDS_VOLUME_PROMPT_FLOOR,
+    get_scene_bounds,
+    list_scene_transforms,
 )
 
 # Must match tools.py's AGENT_LIGHT_PREFIX / unity_bridge.py's _AGENT_LIGHT_PREFIX.
@@ -787,16 +790,23 @@ def get_scene_context() -> str:
     _filtered_count = len([o for o in scene if not o.is_light and o.in_view]) - len(non_lights_in_view)
     _off_camera_count = len([o for o in scene if not o.is_light and not o.in_view])
 
+    def _format_agent_light_line(o) -> str:
+        lp = o.light
+        if lp is None:  # shouldn't happen for an is_light=True object, but keeps pyright honest
+            return f"- {o.name} (instance_id={o.instance_id}): (no light data read back)"
+        return (
+            f"- {o.name} (instance_id={o.instance_id}) "
+            f"[{'IN VIEW' if o.in_view else 'off-camera, not currently visible'}]: "
+            f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), rot=({o.rot_x}, {o.rot_y}, {o.rot_z}), "
+            f"intensity={lp.intensity}, "
+            f"color=({lp.color_r}, {lp.color_g}, {lp.color_b}), "
+            f"color_temperature={lp.color_temperature}K, bounce_intensity={lp.bounce_intensity}, "
+            f"range={lp.range}, spot_angle={lp.spot_angle}, shadow_type={lp.shadow_type}, "
+            f"shadow_strength={lp.shadow_strength}, REAL light_type={lp.light_type} (not the name you gave it)"
+        )
+
     agent_light_lines = "\n".join(
-        f"- {o.name} (instance_id={o.instance_id}) "
-        f"[{'IN VIEW' if o.in_view else 'off-camera, not currently visible'}]: "
-        f"pos=({o.pos_x}, {o.pos_y}, {o.pos_z}), rot=({o.rot_x}, {o.rot_y}, {o.rot_z}), "
-        f"intensity={(lp := get_light_properties(o.instance_id)).intensity}, "
-        f"color=({lp.color_r}, {lp.color_g}, {lp.color_b}), "
-        f"color_temperature={lp.color_temperature}K, bounce_intensity={lp.bounce_intensity}, "
-        f"range={lp.range}, spot_angle={lp.spot_angle}, shadow_type={lp.shadow_type}, "
-        f"shadow_strength={lp.shadow_strength}, REAL light_type={lp.light_type} (not the name you gave it)"
-        for o in agent_lights
+        _format_agent_light_line(o) for o in agent_lights
     ) or "(none yet — this is attempt 1, or you haven't created any lights so far this case)"
 
     non_light_lines = "\n".join(
