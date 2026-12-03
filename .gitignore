@@ -50,3 +50,6 @@ UpgradeLog.htm
 screenshots/*/*/
 !screenshots/*/latest/
 
+# Generated run/eval logs (append-only, grows forever, never meant for version control)
+logs/
+

@@ -331,7 +331,8 @@ async def main():
     print(f"Min pairwise distance across all chosen positions: {min_pairwise:.2f} "
           f"({'DIFFERENTIATED — not a repeated lazy spot' if min_pairwise > 0.5 else 'WARNING: positions suspiciously similar across different targets'})")
 
-    log_path = Path(__file__).resolve().parents[3] / "spatial_eval_log.jsonl"
+    log_path = Path(__file__).resolve().parents[3] / "logs" / "spatial_eval_log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps({"results": results, "min_pairwise_distance": min_pairwise, "distinct_targets": distinct_targets}, default=str) + "\n")
 

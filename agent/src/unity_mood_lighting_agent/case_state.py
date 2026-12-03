@@ -26,7 +26,7 @@ from unity_mood_lighting_agent.unity_skybox import get_skybox
 
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS_DIAGNOSTIC_OVERRIDE", 3))  # permanent default stays 3; override is a one-off diagnostic knob, not a config to leave set
 REPO_ROOT = Path(__file__).resolve().parents[3]
-LOG_PATH = REPO_ROOT / "mood_test_log.jsonl"
+LOG_PATH = REPO_ROOT / "logs" / "mood_test_log.jsonl"
 SCREENSHOTS_DIR = REPO_ROOT / "screenshots"
 
 # --- Guardrail constants — see docs/unity-bridge-history.md's "main.py" section for calibration history ---
@@ -241,6 +241,7 @@ def _log_result(
     if guardrail_firings:
         counts = Counter(guardrail_firings)
         print(f"[guardrail summary] this case fired: {dict(counts)} ({len(guardrail_firings)} total across all attempts)")
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
@@ -271,6 +272,7 @@ def _log_guardrail_rejection(
     if all_firings:
         counts = Counter(all_firings)
         print(f"[guardrail summary] this case fired: {dict(counts)} ({len(all_firings)} total across all attempts)")
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
