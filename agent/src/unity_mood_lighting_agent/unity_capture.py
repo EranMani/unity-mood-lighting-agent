@@ -9,7 +9,7 @@ import tempfile
 
 from pydantic import BaseModel, Field
 
-from unity_mood_lighting_agent.unity_cli_utils import PROJECT_PATH, UNITY_EXE, _run_unity_script
+from unity_mood_lighting_agent.unity_cli_utils import PROJECT_PATH, UNITY_EXE, UnityShellSession, _run_unity_script
 
 GI_SETTLE_FRAMES = 60  # see unity-bridge-history.md — the only value verified end-to-end
 
@@ -54,12 +54,37 @@ def capture_game_view(output_path: str | None = None, settle: bool | None = None
         fd, warmup_path = tempfile.mkstemp(suffix=".png", prefix="mood_capture_warmup_")
         os.close(fd)
         try:
-            for _ in range(GI_SETTLE_FRAMES):
-                _capture_game_view_once(warmup_path)
+            _settle_gi(warmup_path)
         finally:
             os.remove(warmup_path)
 
     return _capture_game_view_once(output_path)
+
+
+def _settle_gi(warmup_path: str) -> None:
+    """Drive GI_SETTLE_FRAMES renders through one warm `unity shell`
+    session instead of GI_SETTLE_FRAMES separate cold subprocess calls —
+    same number of real renders (correctness unchanged, Eran's explicit
+    call), ~4x less OS process-spawn overhead per render (measured live:
+    ~0.33s/call warm vs ~1.3s/call cold). Every call writes to the SAME
+    warmup_path on purpose — only the final, already-cold
+    _capture_game_view_once(output_path) call result is ever read.
+
+    Falls back to the proven cold-call loop on ANY warm-session problem
+    (session won't start, dies mid-loop, a single command fails) — a
+    transport optimization must never risk a missed settle frame."""
+    try:
+        with UnityShellSession() as session:
+            argv = ["command", "capture", "game_view", "--output-path", warmup_path,
+                    "--project-path", PROJECT_PATH, "--result-only"]
+            for _ in range(GI_SETTLE_FRAMES):
+                session.run(argv)
+        return
+    except Exception as e:
+        print(f"[warmup] warm shell session failed ({e!r}) — falling back to per-frame cold calls")
+
+    for _ in range(GI_SETTLE_FRAMES):
+        _capture_game_view_once(warmup_path)
 
 
 def scene_has_active_scgi() -> bool:
