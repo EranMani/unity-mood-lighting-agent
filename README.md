@@ -98,11 +98,11 @@ uv run python src/unity_mood_lighting_agent/eval.py horror golden_hour
 uv run python src/unity_mood_lighting_agent/main.py "apply a cozy mood" --scene "Assets/room/.../Cosmic_Retro_Mesa_Props_Free.unity"
 ```
 
-Every run appends to `mood_test_log.jsonl` and saves a before/after
+Every run appends to `logs/mood_test_log.jsonl` and saves a before/after
 screenshot pair to `screenshots/<case_name>/<timestamp>/` — a new
 timestamped folder every run, never overwritten, plus a `latest/` copy
 kept in sync for stable links (used by this README's demo above). The
-timestamp matches the corresponding `mood_test_log.jsonl` entry exactly.
+timestamp matches the corresponding `logs/mood_test_log.jsonl` entry exactly.
 
 ## Project structure
 
@@ -110,7 +110,7 @@ timestamp matches the corresponding `mood_test_log.jsonl` entry exactly.
 unity-mood-lighting-agent/
 |-- README.md                  - this file
 |-- docs/                      - full documentation, see below
-|-- mood_test_log.jsonl        - append-only log of every run
+|-- logs/                      - generated run/eval logs (gitignored, never committed)
 |-- screenshots/<case>/        - baseline.png + result.png per case
 |-- MoodLightingScene/         - the Unity project (URP, 6000.5.7f1)
 |   `-- Assets/
@@ -120,11 +120,15 @@ unity-mood-lighting-agent/
 `-- agent/                     - the Python agent code (OpenAI Agents SDK)
     |-- pyproject.toml
     `-- src/unity_mood_lighting_agent/
-        |-- unity_bridge.py    - all Unity interop (scene reads/writes, guardrails)
-        |-- tools.py           - the lighting agent's tools (wraps unity_bridge)
+        |-- unity_*.py         - Unity interop, split by subsystem (geometry, camera, capture, lights, emissive, post-processing, skybox, scene)
+        |-- frame_metrics.py   - pixel-level checks on a captured screenshot
+        |-- tools.py           - the lighting agent's tools (wraps the unity_*.py modules)
         |-- agent.py           - the lighting agent + get_scene_context()
         |-- judge.py           - the separate scoring agent
-        |-- main.py            - entry point, the attempt/retry loop
+        |-- case_state.py      - per-case state, lever diffing, run-result logging
+        |-- guardrails.py      - every deterministic pre-judge/pre-render check
+        |-- prompts.py         - every prose string fed to the agent/judge
+        |-- main.py            - orchestration only: the attempt/retry loop
         |-- eval.py            - eval harness, runs the full suite
         |-- eval_suite.json    - the 10 canonical mood test cases
         |-- data/              - HDRI manifest, per-scene baseline snapshots

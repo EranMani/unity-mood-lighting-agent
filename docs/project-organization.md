@@ -2,9 +2,9 @@
 
 Why this repo is laid out the way it is - written down once so it doesn't
 need re-explaining every time a new piece gets added. Rewritten
-2026-11-23 - the original version was stale, still describing the step1-7
-learning-step layout as if it were the whole codebase; the project has
-grown well past that since.
+2026-12-03 - the prior version (2026-11-23) was stale again: it still
+described `unity_bridge.py` as one monolithic file and `main.py` as one
+1,680-line loop, both of which were split apart since.
 
 ## Layout
 
@@ -12,7 +12,7 @@ grown well past that since.
 unity-mood-lighting-agent/          <- the git repo itself
 |-- README.md                        <- project overview, setup, usage
 |-- docs/                             <- full documentation (see README's index)
-|-- mood_test_log.jsonl               <- append-only log of every run
+|-- logs/                             <- generated run/eval logs (gitignored, never committed)
 |-- screenshots/<case>/               <- baseline.png + result.png per case
 |-- .gitignore
 |-- .gitattributes                    <- Git LFS tracking (large binary assets)
@@ -26,11 +26,24 @@ unity-mood-lighting-agent/          <- the git repo itself
     |-- uv.lock
     |-- .env.example                   <- real .env (with the API key) stays local, never committed
     `-- src/unity_mood_lighting_agent/
-        |-- unity_bridge.py            <- ALL Unity interop: scene reads/writes, guardrails, capture
-        |-- tools.py                   <- the lighting agent's tools (wraps unity_bridge)
+        |-- unity_cli_utils.py         <- shared Unity CLI subprocess/JSON plumbing
+        |-- unity_geometry.py          <- transforms, raycasts, list_agent_lights/list_scene_transforms
+        |-- unity_camera.py            <- camera reads (view bounds, frustum)
+        |-- unity_capture.py           <- game_view screenshot capture (GI-settle wait lives here)
+        |-- frame_metrics.py           <- pixel-level checks on a captured screenshot (contrast, visibility)
+        |-- unity_lights.py            <- light property reads/writes
+        |-- unity_emissive.py          <- emissive material reads/writes
+        |-- unity_post_processing.py   <- color adjustments/fog/vignette/ambient reads/writes
+        |-- unity_skybox.py            <- skybox reads/writes
+        |-- unity_scene.py             <- scene open/active-scene reads
+        |-- unity_scene_baseline.py    <- capture/restore the scene's TRUE original state
+        |-- tools.py                   <- the lighting agent's tools (thin @function_tool wrappers over the unity_*.py modules)
         |-- agent.py                   <- the lighting agent + get_scene_context()
         |-- judge.py                   <- the separate scoring agent (structured output)
-        |-- main.py                    <- entry point, ties everything into the attempt/retry loop
+        |-- case_state.py              <- _CaseState, lever-diffing, MAX_ATTEMPTS + guardrail thresholds, run-result logging
+        |-- guardrails.py              <- every deterministic (no-LLM) pre-judge/pre-render check
+        |-- prompts.py                 <- every prose string fed to the agent/judge, one function per site
+        |-- main.py                    <- orchestration only: run(), scene setup, per-attempt steps
         |-- eval.py                    <- eval harness, runs the canonical suite
         |-- eval_suite.json            <- the 10 canonical mood test cases, each with its assigned scene
         |-- data/
@@ -65,20 +78,39 @@ This prevents Python from accidentally importing in-progress source code
 instead of the properly installed package when running tests or scripts -
 `uv` already encodes the convention, no need to design it.
 
-## Why `unity_bridge.py` holds everything, instead of one file per concern
+## Why Unity interop is split by subsystem (`unity_*.py`), not one `unity_bridge.py`
 
-Every Unity interop function - scene reads, light/post-processing writes,
-screenshot capture, guardrails, scene baseline capture/restore - lives in
-one file. This started as a pragmatic "flat files, no folders-per-concern
-until it's justified" call back when the file was small (step 8), and has
-been left that way deliberately since: splitting it now would mean picking
-a taxonomy (by Unity subsystem? by read-vs-write? by guardrail-vs-not?)
-with no forcing function yet proving one is better than another. Revisit if
-the file keeps growing and a genuine seam appears - not before.
+Used to be one file holding every Unity interop function - scene reads,
+light/post-processing writes, screenshot capture, guardrails, scene
+baseline capture/restore. Split on 2026-12-03 once the file passed the
+point a human could hold its contents in their head: each `unity_*.py`
+owns exactly one Unity subsystem (geometry, camera, capture, lights,
+emissive, post-processing, skybox, scene-lifecycle), `frame_metrics.py`
+owns pixel-level checks on an already-captured screenshot (no Unity CLI
+calls at all), and `unity_cli_utils.py` owns the shared subprocess/JSON
+plumbing every other module calls into. History of the individual
+functions (why a given guardrail threshold is what it is, bugs that led
+to a given check existing) is preserved in `docs/unity-bridge-history.md`,
+not duplicated into each new file's docstrings.
 
-## Why `tools.py` is separate from `unity_bridge.py`
+## Why `main.py` is orchestration-only, not also state/guardrails/prompts
 
-`unity_bridge.py` is the raw capability layer - plain functions, no agent
+Also split on 2026-12-03, same motivation: `main.py`'s `run()` had grown
+to 1,680 lines mixing four genuinely different concerns. `case_state.py`
+owns `_CaseState`/`_GiveUp`/lever-diffing/run-result logging (plus
+`MAX_ATTEMPTS` and the guardrail threshold constants, kept here
+specifically so `guardrails.py` can import them without a circular
+dependency on `main.py`). `guardrails.py` owns every deterministic
+pre-judge/pre-render check. `prompts.py` owns every piece of prose fed to
+the agent or the judge, as plain parameterized functions (not an enum or
+template registry - several messages branch on live data, and all of
+them interpolate data their caller already computed). `main.py` itself is
+left with only the actual sequence of steps: scene setup, per-attempt
+agent call, calling into the other three, the judge call.
+
+## Why `tools.py` is separate from the `unity_*.py` modules
+
+`unity_*.py` are the raw capability layer - plain functions, no agent
 awareness, callable from anywhere (eval scripts, one-off terminal checks,
 the agent's tools). `tools.py` is the thin `@function_tool`-wrapped layer
 the lighting agent actually sees - docstrings written for the LLM, not for
@@ -111,6 +143,9 @@ same spirit as `docs/build-log.md` but at the code level instead of prose.
   `MoodLightingScene/` or a separate top-level folder. Not needed yet -
   nothing has required Unity-side scripting so far, everything goes through
   `script eval`/`component get_fields`/`gameobject create` style CLI calls.
-- Whether `unity_bridge.py` eventually gets split by subsystem (lights vs.
-  post-processing vs. scene-lifecycle) - see the section above; no forcing
-  function yet.
+- Whether this project gets an automated test suite (`tests/`, pytest). Every
+  verification to date has been a live manual check against a running Unity
+  Editor - real, but not CI-able and not repeatable without a human at the
+  keyboard. The pure-Python pieces (lever diffing, prompt generation,
+  guardrail threshold math) don't need a live Editor and are the obvious
+  first candidates if this gets tackled.
