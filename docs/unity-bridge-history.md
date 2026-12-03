@@ -308,3 +308,212 @@ these stats used to gatekeep.
   disable path that was also one of the N+1 per-light cost sources behind
   this project's ~20-minute/attempt slowdown (see Status.md's 2026-11-29
   entry for the full timing investigation).
+
+## main.py (the attempt loop)
+
+Relocated 2026-12-03 when `main.py`'s 1,460-line `run()` function was broken
+into named step functions (readability pass, Eran's call) and the module's
+giant inline comments were moved here. Each function in `main.py` now keeps
+a short docstring; the real "why" for every guardrail/mechanism below lives
+in this section instead.
+
+### Guardrail constants (KEY_LIGHT_P90_LIFT_FLOOR, RANGE_DIAGONAL_FRACTION_FLOOR, HORROR_RANGE_DIAGONAL_FRACTION_CEILING, GRADING_SEVERITY_FLOOR)
+
+- `KEY_LIGHT_P90_LIFT_FLOOR=0.15`: found live that a horror attempt scored
+  4/10 as "underexposed... reads like dimmed, not deliberately lit" while
+  STILL passing the contrast-spread/p10 check (spread + dark-zone darkness
+  were both fine) — its own p90 measured 44 against baseline p90=112, i.e.
+  the "dominant key light" never actually got brighter than the room's own
+  unlit ambient highlight. Spread/p10 catch "too flat" and "not dark
+  enough"; neither catches "the supposedly dominant light never actually
+  dominates," a third, independent failure mode. Originally 1.05 (5% over
+  baseline), recalibrated to 0.15 after the camera-near-clip-plane fix (see
+  unity-bridge-history.md's frame_metrics section) changed baseline p90 to
+  145 — every confirmed-good high-contrast result (horror p90=10, eerie_lab
+  p90=3, noir p90=15, post_apocalyptic p90=24) measured nowhere close to the
+  old ratio's new requirement (152.2). Root cause deeper than a stale
+  number: whole-frame p90 requires 10% of ALL pixels to be that bright, a
+  tight, contained dramatic key light's pool (by design, covering a small
+  fraction of the frame) essentially never moves a 90th-percentile stat
+  computed over the WHOLE frame, even when it's exactly the right look.
+  Skipped entirely for HORROR (same blind spot, HORROR's pool is meant to
+  be even smaller).
+- `RANGE_DIAGONAL_FRACTION_FLOOR=0.25`: found via the full eval suite — every
+  "restrained"-archetype failure shared the identical judge complaint
+  (isolated bright dots, no real shadow-shaping key) while the agent's own
+  reasoning used the exact right vocabulary, it understood the concept, it
+  just picked a `range` disconnected from the room's real physical scale.
+  Checks the claimed KEY's real range against `get_camera_view_bounds()`'s
+  diagonal (not the whole-scene bounds — a sprawling multi-room scene's
+  whole-scene box isn't "the room" the camera is looking at, see
+  unity-bridge-history.md's unity_geometry section for that fix). Bumped
+  0.20 -> 0.25 after a passing attempt landed its key range EXACTLY at the
+  old ceiling with zero headroom for the judge's own "slightly widen"
+  feedback to land.
+- `HORROR_RANGE_DIAGONAL_FRACTION_CEILING=0.45`: HORROR gets the OPPOSITE
+  rule from every other archetype — 3 independent research passes (ASC
+  interviews, Dead Space's own GDC talks, Darkwood/Outlast postmortems)
+  converged on horror's correct key being a SMALL, contained pool (5-15% of
+  the room diagonal), not a room-shaping one. Before this, the single
+  shared `RANGE_DIAGONAL_FRACTION_FLOOR` (a floor requiring >=25%) was
+  actively REJECTING the structurally correct horror behavior. Bumped
+  0.25 -> 0.45 after Eran's own read of a result ("awful... looks like a
+  flashlight") — confirmed via debug that camera `focus_distance=3.82` and
+  the resulting key range landed at 3.0, almost exactly equal to
+  focus_distance, meaning the light's falloff sphere barely reached PAST
+  the subject with zero spill onto surrounding geometry.
+- `GRADING_SEVERITY_FLOOR=3.9`: pure arithmetic on the decision's own
+  numbers (no render cost) catching a likely crush BEFORE paying for a
+  render/vision guardrail call at all. Calibrated against one measured
+  case (not a validated formula across scenes): neutral grading measured
+  mean=38.4; stacking post_exposure/contrast/saturation/color_filter
+  (severity~2.5) cut it to ~9.9 with NO vignette involved yet; adding
+  vignette on top (severity~3.25) crushed it to ~0.4 (near-total black).
+  Recalibrated twice more after the camera-clip-plane fix changed baseline
+  brightness (3.3 was still too tight, real attempts were being
+  pre-render-rejected without ever finding out if they'd render fine), and
+  once more after a genuinely good full-B&W noir frame
+  (`saturation=-100`) got rejected anyway — root cause: URP's saturation is
+  luma-preserving (doesn't scale luminance), so now only OVER-saturation
+  (positive values) counts toward the severity score.
+
+### `_snapshot_lever_state()` / `_diff_levers()`
+
+Deterministic scene-state diffing (2026-11-25, Eran's call) — the agent's
+own self-reported `lever_accounting` has been caught diverging from
+reality before, so every attempt's real before/after state is diffed in
+code instead of trusted from the model's own account. Scoped to
+agent-created lights only (2026-11-29): this was found live as a THIRD
+redundant per-light `get_light_properties()` loop (after
+`get_scene_context()` and the real_light_state loop), on the 77-light
+Synty scene this alone was ~230s of pure Unity CLI round-trip overhead
+every attempt, called twice per attempt. The scene's original lights are
+disabled wholesale and never touched again this case, so there's nothing
+to diff there anyway. A newly created light counts as a position/rotation
+change too (fixed same day it was found live) — placing a brand new light
+IS a spatial decision, it shouldn't need a redundant separate move of an
+existing light just to satisfy the transform guardrail.
+
+### The judge->agent rotation feedback loop (`rotation_fix_not_applied` guardrail)
+
+Direct judge<->agent wiring per Eran's explicit design (2026-12-02): when a
+judge call recommends `lever=ROTATION` for a specific light, that light's
+instance_id is tracked for exactly the NEXT attempt. If that next attempt's
+REAL aim (verified via `check_rotation_aims_at_geometry`, not the agent's
+own claim) still hits the same object as last attempt, this guardrail
+fires. First real trigger burned the FINAL attempt of a case, demonstrating
+the project's own cost concern live — explicitly decided NOT to fix this
+with more attempts/calls (Eran's call: against the project's cheap/
+code-orchestrated positioning), stayed inside the existing 3-attempt budget
+and fixed the underlying compliance problem instead.
+
+### `no_transform_change` / `no_emissive_change` / `no_bounce_intensity_change` guardrails — the cumulative-vs-per-attempt bug class
+
+All three share one bug shape, found and fixed at different times:
+checking THIS ATTEMPT's own diff (`attempt_levers`) demands the lever
+change EVERY single attempt forever, even after it's already been set
+correctly once — a run that set bounce_intensity=11 then 12.5, then
+correctly left it alone on attempt 3 to fix position/rotation instead, got
+wrongly rejected. Real data confirmed this for `no_emissive_change`
+specifically: it fired on 8 of 8 eval runs, always on attempt 1, because it
+was still checking the per-attempt shape its two siblings had already been
+fixed to use `levers_touched_this_run` (accumulated across the WHOLE case)
+instead. `no_transform_change` itself exists because a 5-attempt full-trace
+diagnostic proved the agent never once touched light position/rotation
+across a whole run no matter how many times prose told it to try something
+different (2026-11-25) — the `range_only_fix_expected` one-shot exemption
+(2026-11-29) waives this requirement for exactly ONE following attempt when
+the previous attempt was correctly, minimally responding to a range-only
+guardrail rejection (narrowing `falloff_range`, nothing else) — found live
+that a correct attempt-3 doing exactly that got wrongly bounced here before
+reaching the exemption.
+
+### `no_real_key_light` guardrail
+
+2026-11-29: a completely unlit scene (zero real KEY light) could previously
+sail straight to the judge — the range guardrail only ever ran
+`if key_assignments:`, so claiming NO key at all skipped it entirely.
+Cheap, early, no screenshot needed — requires at least one `role=KEY`
+assignment to resolve to a REAL light that actually exists this attempt
+(verified against `real_light_state`, not self-report), for EVERY
+archetype, not just high-contrast ones. Also serves as a backstop for the
+placeholder-instance_id bug (agent describes a plan without ever calling
+`create_light`) now that `tool_choice="required"` (agent.py) should mostly
+prevent it at the source.
+
+### Visibility / contrast / key-light-p90-lift / range guardrails
+
+Found live that a "post-apocalyptic" attempt went to a near-pure-black
+frame (mean_brightness=4.1/255, 98.8% near-black) after 3 attempts of
+pushing exposure/vignette/fog further in the same direction with no signal
+it had crossed into "unreadable" — this CANNOT be caught by clamping any
+single field's value, it was the COMPOUND effect of several individually-
+reasonable changes stacking together. The only reliable check is on the
+actual RENDERED pixels, run BEFORE the (expensive) judge LLM call so a
+genuinely blank frame never costs a model call at all. The contrast
+guardrail is the OPPOSITE failure mode (visible but flat, no real
+brightness spread) — only meaningful for moods that call for high
+contrast, gated on the agent's own `requires_high_contrast`. The p90-lift
+and range checks are nested AFTER contrast passes because they're each
+checking a different, independent failure mode on top of "has real
+contrast" (see their own constant entries above).
+
+### HORROR-specific guardrails (`horror_key_not_directional`, `horror_key_range_too_large`, `horror_rim_competing_with_key`, `horror_grading_exceeds_post_gi_ceiling`, `horror_key_color_value_too_dim`)
+
+- **light_type**: 2026-12-02, REVERTED a 2026-11-30 pivot to force
+  Directional — that pivot created an undocumented structural contradiction
+  with the range-ceiling guardrail right below it (a Directional light has
+  NO range/falloff at all, so that guardrail explicitly SKIPS Directional —
+  meaning horror's key could never form a pool once forced Directional).
+  Score history confirms this was a real regression: horror hit 8/10 under
+  the old Spot/Point void-framing key, then plateaued at 5-6/10 across every
+  run since the Directional pivot, with the judge repeatedly complaining the
+  key reads "too pool-like and under-shaped."
+- **rim competing with key** (2026-11-29): the single most-repeated specific
+  complaint across 4 separate passing/near-passing horror runs ("the rim is
+  competing with the key," "too present for a subordinate cue") — prose
+  alone wasn't enough (same "concept right, no number to check against" gap
+  as the KEY range guardrail), so this became a real verified check: rim
+  intensity must stay under ~35% of the key's real intensity.
+- **grading-exceeds-post-GI-ceiling** (2026-11-30): the very first post-GI
+  horror run immediately regressed by stacking ambient-near-zero + heavy
+  post_exposure/contrast/fog/vignette all at once — each lever individually
+  under its own old ceiling, but together crushing a genuinely GI-lit room
+  back to "soft cyan haze... not a convincing carved pool." The ambient
+  floor half of this guardrail was DROPPED 2026-12-02 after being
+  root-caused as a leftover from the Directional-key era, directly
+  contradicting this project's own existing FILL guidance (ambient near 0
+  for dramatic moods) — the 4 remaining post_exposure/contrast/fog/vignette
+  ceilings are genuine whole-frame-crush prevention, independent of GI.
+- **key color-value too dim** (2026-11-30): found live immediately after the
+  grading-ceiling guardrail above started working — intensity climbed
+  4.2 -> 6.2 -> 8.5 across 3 whole attempts while the KEY's own color stayed
+  a near-black navy (0.09, 0.19, 0.23) the entire time. Unity multiplies
+  intensity BY each color channel, so a dark color is a second, hidden
+  intensity knob the agent wasn't accounting for. Updated the same day to
+  fold in `bounce_intensity` once real-time GI changed the correct recipe
+  (direct intensity meant to stay LOW while bounce_intensity carries real
+  dominance) — without factoring bounce in, this guardrail would wrongly
+  reject the correct new low-direct-intensity recipe.
+
+### The judge call and MUST_FIX feedback formatting
+
+The judge is handed the SAME real scene state the agent's own
+`attempt_history` gets (2026-11-27) — role assignments, real per-light
+values, global grading, the agent's own committed `target_key_fill_ratio`/
+`shadow_strength`/`target_effective_brightness` (so a gap between stated
+intent and real numbers is itself visible to score), its own
+`atmosphere_plan.reasoning` for THIS attempt, and
+`judge_feedback_acknowledgments` (verified against the real diff, not taken
+on faith) — all per-attempt data the agent just produced, never the judge's
+own memory of anything (the judge itself stays stateless, a deliberate
+anti-sycophancy guardrail from 2026-11-26: a judge with memory of its own
+past verdicts would be tempted to score "trying to improve" generously).
+`MUST_FIX` (2026-12-02): rotation recommendations specifically get pulled
+out of the recommendation list into their own top-priority block, not
+buried as one bullet among several — backed by real multi-constraint-
+compliance research (compliance drops as the number of competing
+constraints in one instruction rises, models default to whichever is
+cheapest to satisfy), confirmed as exactly this project's own symptom (the
+judge asks for rotation, the agent "fixes" intensity/color instead because
+it's the cheaper lever).
