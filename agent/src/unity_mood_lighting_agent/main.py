@@ -561,9 +561,15 @@ async def _run_lighting_agent(state: _CaseState, prompt_text: str) -> LightingDe
     """Capture the current live state as a visual starting point, build
     this attempt's full conversation turn, and run the lighting agent.
 
+    settle=False: this capture is reference-only context for the agent's
+    own eyes, never pixel-measured by a guardrail or the judge, so it
+    doesn't need the ~85s GI settle wait that post_attempt_capture (the
+    one that IS measured) still pays for. Halves the GI-settle cost per
+    attempt — see docs/unity-bridge-history.md.
+
     >>> LLM AGENT CALL <<< — `await Runner.run(agent, prompt)` below is
     the actual model call that decides this attempt's lighting."""
-    capture = capture_game_view()
+    capture = capture_game_view(settle=False)
     image_url = image_to_data_url(capture.path)
     current_turn = {
         "role": "user",
