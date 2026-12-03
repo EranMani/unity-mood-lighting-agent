@@ -4102,7 +4102,7 @@ Took item #1 from the ranked list above immediately, same session.
 2. Re-test the position-vs-rotation clarification with a run that actually exercises a judge rotation-complaint → retry cycle — this run's own `rotation_fix_not_applied` pending state (judge asked for a rotation change) is exactly that opportunity, carry it into the next run.
 3. Light-type research as a full subagent pass still undone (today's two fixes were direct code-read root-causes, not the originally planned research deliverable).
 
-## Full HORROR archetype rewrite: stripped numeric micromanagement, grounded in cited research (2026-12-03, same day, LATEST)
+## Full HORROR archetype rewrite: stripped numeric micromanagement, grounded in cited research (2026-12-03, same day)
 
 Eran's explicit call, a real architecture decision not a bug fix: challenged whether the "wide-key" vs "small-pool" fork from last entry needed picking at all, or whether the prose was over-specifying tactics instead of describing intent — directly the project's own standing rule from 2026-11-25 ("guardrails stay safety nets, never a creativity limiter; prescriptive instructions get loosened, not tightened") that this archetype's prose had quietly violated for a month (0.20→0.25→0.45 range ceiling, "1.5-2x focus_distance", bounce_intensity 7x/11x/15x chase, etc.).
 
@@ -4120,4 +4120,24 @@ Eran's explicit call, a real architecture decision not a bug fix: challenged whe
 1. Run horror again (ideally 2-3x) to get a real read on whether the rewritten prose holds, regresses, or improves vs. the pre-rewrite 6/10 baseline — one sample each side isn't enough to conclude anything about quality yet, only that the mechanics (Spot/Point pool, FILL light creation, guardrails) are all firing as designed.
 2. Watch specifically whether the agent keeps reaching for a weak FILL light instead of the scene's existing emissive practicals as its "motivated secondary" — if this repeats, the HORROR prose's MOTIVATED SECONDARY LIGHT paragraph may need a one-line nudge toward "prefer the emissive lever over a new FILL light", without reintroducing numeric micromanagement.
 3. Carry over: re-test the position-vs-rotation fix with a run that actually exercises a judge rotation-complaint → retry cycle.
+
+## "5 min/attempt" complaint fixed via a warm-shell GI transport; main.py split 4 ways; verified end to end (2026-12-03, same day, LATEST)
+
+Eran's complaint to start this pass: "a user wont wait 5 minutes for a single attempt." Traced it instead of guessing — full reasoning + the live `UnityShellSession` measurements are in `docs/unity-bridge-history.md`'s `unity_capture.py` section; this entry is the eval-result side of the same work.
+
+1. **First pass, redundant Unity CLI round-trips (cheap fix, done before the GI work below)**: the attempt loop re-walked the ENTIRE scene via `list_scene_transforms()` every attempt even though only the agent's own lights ever change mid-case. Cached the full walk once per case, added a cheap `list_agent_lights()` for the per-attempt refresh. Found the same bug shape in 3 HORROR guardrails each independently re-calling `get_light_properties()` per light — fixed via one shared `light_by_id` dict per attempt.
+
+2. **The real dominant cost, root-caused not accepted**: `GI_SETTLE_FRAMES=60` warmup renders before every scored capture, ~85s/capture. Measured live that a Unity CLI call doing nothing costs the same ~1.3s as a real capture — the "settle cost" is ~100% OS process-spawn overhead, not render time. Moved the settle loop onto `unity shell --protocol ndjson` (a warm, already-connected Editor session), ~4x faster per call, same 60 real frames, same correctness. Found and confirmed (3 independent checks) a real CLI limitation along the way: `command <subcommand>` dispatch through this protocol never returns inline data, so the fix only covers calls that don't need data back (`capture game_view --output-path <path>`, where the path is already known) — every scene-read call stays on the proven cold path for now.
+
+3. **Verified end to end on a real case, not just the capture in isolation**: ran `horror` twice post-fix.
+   - A single settled capture: **22.5s**, down from ~85s (~3.8x).
+   - A full 3-attempt case: **5m16s wall-clock, PASS 6/10**. Guardrail firings confirmed only 2 of 3 attempts actually paid for a settled capture (attempt 1 rejected pre-render by `no_emissive_change`); the other 2 each paid ~22.5s instead of the old ~85s.
+   - **Honest framing**: the GI-settle fix is real and measured, but the case's remaining ~5 minutes is now dominated by LLM call latency (3 lighting-agent calls + 1 judge call), not Unity-side cost. The original "5 minutes per attempt" complaint is mostly resolved on the Unity-side cost that was actually driving it; LLM latency is a separate, not-yet-tackled problem.
+
+4. **Alongside the perf work, a file-organization pass** (Eran's own "senior engineer" proposal): split the old monolithic `unity_bridge.py` into 10 topic modules + `frame_metrics.py`, decomposed `main.py`'s `run()` from ~1,460 lines to 73 named step functions, then split `main.py` again into `guardrails.py`/`case_state.py`/`prompts.py`, landing `main.py` at 641 lines of orchestration only. Also untracked 5 generated run/eval log files that had been committed to git at the repo root, and refreshed `docs/project-organization.md` + `README.md`, both still describing the pre-split layout.
+
+**Open for next session (ranked)**:
+1. No automated test suite exists anywhere in this project — every verification ever done here has been a live manual Unity check, not CI-able. The pure-Python pieces (lever diffing, prompt generation, guardrail threshold math) don't need a live Editor.
+2. The `command <subcommand>`/ndjson `data: null` limitation is worth reporting to Unity or finding a workaround for — it's the only thing blocking the REST of this project's Unity CLI traffic (every scene-read) from the same warm-session speedup.
+3. LLM call latency (now the dominant remaining per-case cost) hasn't been investigated at all this session — worth a look if "5 minutes per case" still feels too slow once the Unity-side win is confirmed stable.
 

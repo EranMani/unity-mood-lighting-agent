@@ -135,6 +135,48 @@ sit inline as giant comments, just moved so the code is scannable.
   inside a Renderpass" / render-target-size-mismatch console errors from
   exactly that). Driving settling through N repeats of the project's own
   proven-clean capture command is slower but has zero corruption risk.
+- `UnityShellSession`/`_settle_gi()` (2026-12-03): the "~1.4s per
+  settle-render" cost above turned out to be almost entirely OS
+  process-spawn/connect overhead, not render time — measured live, a
+  no-op `script eval: return 1;` cold call costs the same ~1.3s as a real
+  `capture game_view` cold call. Fixed the transport, not the frame
+  count: `unity shell --protocol ndjson` (documented in the CLI's own
+  vendored skill, `integration-advanced.md` → "Machine/agent mode") is a
+  persistent, already-connected Editor session that many commands can
+  share without re-paying process-spawn cost each time. Verified live:
+  ~0.33s/call warm vs ~1.3s/call cold (~4x), same 60 real settle frames,
+  same GI correctness, nothing about the Eran's "correctness over speed"
+  call from 2026-12-02 changed.
+  - Real limitation, confirmed 3 separate ways (wrong request framing
+    fixed, then `--code` vs. a bare positional arg fixed, then a
+    raw-bytes stdout capture to rule out a hidden second response line):
+    `command <subcommand>` dispatch through this ndjson protocol never
+    threads the Editor's own result value back — `envelope.data` comes
+    back `null` every time, even on success, regardless of
+    `--result-only`/`--format json`/`--code` vs `--file`. A plain
+    top-level command (`status --format json`) populates `data`
+    correctly through the same channel; only the nested
+    `command <subcommand>` dispatch path doesn't. This blocks moving any
+    OTHER Unity CLI call (every scene-read: `get_light_properties`,
+    `list_agent_lights`, `scene_has_active_scgi`, etc.) onto a warm
+    session, since those need the returned value, not just a
+    side-effect. `capture game_view --output-path <path>` doesn't need
+    the returned value (the path is already known), so it's the one call
+    shape safe to move today.
+  - `UnityShellSession` (`unity_cli_utils.py`) is used ONLY inside
+    `_settle_gi()` (`unity_capture.py`) for exactly this reason, and
+    falls back to the proven cold per-frame loop on ANY warm-session
+    problem (won't start, dies mid-loop, a single command fails) — a
+    transport optimization must never risk silently missing a settle
+    frame.
+  - Verified end to end on a real case, not just the capture in
+    isolation: a settled capture dropped to 22.5s (from ~85s). A full
+    3-attempt `horror` case: 5m16s wall-clock, PASS 6/10 — the remaining
+    time is now dominated by LLM call latency (3 lighting-agent calls + 1
+    judge call), not Unity-side cost. That's the actual "a user wont
+    wait 5 minutes for a single attempt" complaint this work started
+    from, mostly resolved; LLM latency is a different problem, not
+    tackled this session.
 
 ## frame_metrics.py
 
