@@ -22,7 +22,8 @@ import json
 import sys
 from pathlib import Path
 
-from unity_mood_lighting_agent.main import LOG_PATH, run
+from unity_mood_lighting_agent.case_state import LOG_PATH
+from unity_mood_lighting_agent.main import run
 
 SUITE_PATH = Path(__file__).resolve().parent / "eval_suite.json"
 
