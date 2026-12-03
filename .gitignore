@@ -42,3 +42,11 @@ _Recovery/
 .DS_Store
 Thumbs.db
 agent/src/unity_mood_lighting_agent/.hermes-tmp.*
+
+# Unity-generated upgrade log, not project content
+UpgradeLog.htm
+
+# Per-run screenshot timestamp folders (test artifacts) — only latest/ is tracked
+screenshots/*/*/
+!screenshots/*/latest/
+
